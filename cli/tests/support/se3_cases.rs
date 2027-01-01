@@ -621,8 +621,8 @@ pub(crate) fn arithmetic(case: &str) {
 
 // Feed the unchanged B3 reducer actual Session evidence while the
 // consumer is stopped. No production owner or logging default is involved.
-#[test]
-fn d2_health_survives_recording_faults() {
+#[allow(dead_code)]
+pub(crate) fn d2_health_survives_recording_faults() {
     use gev_ai::ailog::{BlockedRecording, TargetInfo};
     use gev_ai::client::ChatMessage;
     use gev_ai::exec::{mock::MockExecutor, CustodyPhase, ExecOutcome};

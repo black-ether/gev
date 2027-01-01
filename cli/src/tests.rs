@@ -150,21 +150,14 @@ fn logger_creation_success_resolves_once_and_redacts() {
     recording.attach(&mut embedded, None);
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     let close = recording.take_close().expect("embedded receipt held by host");
-    // Production close() caps its wait at 100 ms; wait for the drain
-    // worker to flush session_end before asserting Complete, or a
-    // slow runner fails this with Timeout despite intact events.
+    // Production close() caps its wait at 100 ms; observe the writer's
+    // completion signal with a generous deadline, then collect the
+    // already-completed receipt within the unchanged close cap.
     close.begin_close();
-    let events_path = embedded.logger().unwrap().session_dir().join("events.jsonl");
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let flushed = std::fs::read_to_string(&events_path)
-            .map(|text| text.contains("\"session_end\""))
-            .unwrap_or(false);
-        if flushed || std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        close.wait_finished(std::time::Instant::now() + Duration::from_secs(20)),
+        "recording writer did not signal completion"
+    );
     assert_eq!(
         close.close(std::time::Instant::now() + Duration::from_millis(100)),
         gev_ai::ailog::RecordingStatus::Complete,

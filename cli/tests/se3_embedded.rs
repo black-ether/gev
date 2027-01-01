@@ -72,6 +72,11 @@ fn fill_stderr() {
 }
 
 #[test]
+fn d2_health_survives_recording_faults() {
+    embedded::cases::d2_health_survives_recording_faults();
+}
+
+#[test]
 fn child() {
     let Ok(case) = std::env::var("GEV_B3_CASE") else {
         return;

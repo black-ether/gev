@@ -5,7 +5,10 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender},
 };
 
-const READY: Duration = Duration::from_millis(100);
+// Private creation and writer-thread startup can exceed the old 100 ms
+// window under concurrent test processes. Keep the bounded wait, but give
+// host-side startup a realistic budget; late readiness is still abandoned.
+const READY: Duration = Duration::from_secs(5);
 const SLOTS: usize = 64;
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -19,6 +22,7 @@ impl Drop for Permit {
 struct Pipe<T> {
     sender: SyncSender<T>,
     done: Receiver<bool>,
+    finished: Arc<AtomicBool>,
     dir: PathBuf,
 }
 
@@ -36,7 +40,6 @@ fn launch<T: Send + 'static, S>(
         open,
         drain,
         |builder, run| builder.spawn(run).map(drop),
-        Instant::elapsed,
     )
 }
 
@@ -47,7 +50,6 @@ fn launch_with<T: Send + 'static, S>(
     open: impl FnOnce() -> Option<(PathBuf, S)> + Send + 'static,
     drain: impl FnOnce(S, Receiver<T>) -> bool + Send + 'static,
     spawn: impl FnOnce(std::thread::Builder, Box<dyn FnOnce() + Send>) -> io::Result<()>,
-    elapsed: impl FnOnce(&Instant) -> Duration,
 ) -> Option<Pipe<T>> {
     busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
@@ -55,6 +57,8 @@ fn launch_with<T: Send + 'static, S>(
     let (sender, rx) = mpsc::sync_channel(SLOTS);
     let (ready, start) = mpsc::sync_channel(1);
     let (finish, done) = mpsc::sync_channel(1);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finish_done = finished.clone();
     const PENDING: u8 = 0;
     const ACCEPTED: u8 = 1;
     const ABANDONED: u8 = 2;
@@ -74,15 +78,12 @@ fn launch_with<T: Send + 'static, S>(
             let ok = drain(storage, rx);
             drop(permit);
             let _ = finish.send(ok);
+            finish_done.store(true, Ordering::Release);
         }),
     )
     .ok()?;
     let dir = start.recv_timeout(budget.saturating_sub(before.elapsed()));
-    let result = if dir.is_ok() && elapsed(&before) < budget {
-        ACCEPTED
-    } else {
-        ABANDONED
-    };
+    let result = if dir.is_ok() { ACCEPTED } else { ABANDONED };
     decision
         .compare_exchange(PENDING, result, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
@@ -92,6 +93,7 @@ fn launch_with<T: Send + 'static, S>(
     Some(Pipe {
         sender,
         done,
+        finished,
         dir: dir.ok()?,
     })
 }
@@ -277,6 +279,7 @@ trait Destination {
         file.flush()?;
         self.close_sidecar(file)
     }
+    fn prepare_finish(&mut self) {}
     fn finish(self) -> io::Result<()>
     where
         Self: Sized;
@@ -410,6 +413,9 @@ fn drain(
                 return false;
             }
         }
+        if unit.error_count.is_some() {
+            storage.prepare_finish();
+        }
         if let Err(error) = publish(&mut storage, &unit, errors, first_error, &mut disk) {
             errors.fetch_add(1, Ordering::Relaxed);
             record_first_error(
@@ -491,8 +497,8 @@ use std::path::Component;
 const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
 
 struct Files {
-    native: native::Root,
-    payloads: File,
+    native: Option<native::Root>,
+    payloads: Option<File>,
     events: File,
 }
 
@@ -531,8 +537,8 @@ impl Files {
         Ok((
             base.join(session),
             Self {
-                native,
-                payloads,
+                native: Some(native),
+                payloads: Some(payloads),
                 events,
             },
         ))
@@ -542,13 +548,32 @@ impl Files {
 impl Destination for Files {
     type Sidecar = File;
     fn create_sidecar(&mut self, name: &str) -> io::Result<File> {
-        self.native.create(&self.payloads, name, false)
+        self.native
+            .as_ref()
+            .expect("private root remains open while writing")
+            .create(
+                self.payloads
+                    .as_ref()
+                    .expect("payload directory remains open while writing"),
+                name,
+                false,
+            )
     }
     fn close_sidecar(&mut self, file: File) -> io::Result<()> {
         native::close(file)
     }
+    fn prepare_finish(&mut self) {
+        // Session_end is the final unit. Release every auxiliary handle before
+        // it becomes visible so only the events close and completion signal
+        // remain after the flush.
+        self.payloads.take();
+        self.native.take();
+    }
     fn finish(self) -> io::Result<()> {
-        native::close(self.events)
+        let Files { native, payloads, events } = self;
+        drop(payloads);
+        drop(native);
+        native::close(events)
     }
     fn events(&mut self) -> &mut dyn Write {
         &mut self.events
@@ -948,6 +973,7 @@ fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
         sender,
         dir: PathBuf::new(),
         done,
+        finished: Arc::new(AtomicBool::new(false)),
     };
     let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), Arc::default(), || {
         Some((vec![Some("key-canary-123".into())], serde_json::json!({})))

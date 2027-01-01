@@ -69,26 +69,33 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+struct Served {
+    response: bool,
+    dropped: bool,
+}
+
 fn serve_connection(
     stream: &mut std::net::TcpStream,
-    chat_response: &str,
+    served: usize,
+    responses: &[String],
     seen_heads: &Mutex<Vec<String>>,
     seen_bodies: &Mutex<Vec<String>>,
-    send: impl FnOnce(&mut std::net::TcpStream, &str) -> bool,
-) -> Option<bool> {
+    send: impl FnOnce(usize, &mut std::net::TcpStream, &str) -> bool,
+) -> Served {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut body_at = None;
     while body_at.is_none() {
         match stream.read(&mut chunk) {
-            Ok(0) => return Some(true),
+            // An aborted background context probe is not a dropped provider
+            // connection and must not consume a scripted chat response.
+            Ok(0) | Err(_) => return Served { response: false, dropped: false },
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
                     body_at = Some(pos + 4);
                 }
             }
-            Err(_) => return Some(true),
         }
     }
     let body_at = body_at.unwrap();
@@ -103,9 +110,8 @@ fn serve_connection(
         .unwrap_or(0);
     while buf.len() < body_at + len {
         match stream.read(&mut chunk) {
-            Ok(0) => return Some(false),
+            Ok(0) | Err(_) => return Served { response: false, dropped: true },
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return Some(false),
         }
     }
     if head.lines().next().is_some_and(|line| line.contains("/models")) {
@@ -117,12 +123,14 @@ fn serve_connection(
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
-        return None;
+        return Served { response: false, dropped: false };
     }
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
         .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
-    Some(send(stream, chat_response))
+    let response = &responses[served.min(responses.len() - 1)];
+    let ok = send(served, stream, response);
+    Served { response: true, dropped: !ok }
 }
 
 /// A stub that answers each request with the next
@@ -169,13 +177,18 @@ fn start_response_stub(
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let response = &responses[served.min(responses.len() - 1)];
-            if let Some(ok) = serve_connection(&mut stream, response, &seen_heads, &seen_bodies, |stream, response| {
-                send(served, stream, response)
-            }) {
-                if !ok {
-                    dropped_count.fetch_add(1, Ordering::SeqCst);
-                }
+            let outcome = serve_connection(
+                &mut stream,
+                served,
+                &responses,
+                &seen_heads,
+                &seen_bodies,
+                |served, stream, response| send(served, stream, response),
+            );
+            if outcome.dropped {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
+            }
+            if outcome.response {
                 served += 1;
             }
         }
@@ -6483,6 +6496,51 @@ fn schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold() {
     assert_eq!(requests[1]["tools"][1]["function"]["name"], "schedule");
     assert!(requests[2].get("tools").is_none());
     assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn scripted_stub_ignores_models_and_aborted_connections() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connect = || {
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    };
+    let responses = vec![sse_reply(REPLY), sse_reply("second answer")];
+    let heads = Mutex::new(Vec::new());
+    let bodies = Mutex::new(Vec::new());
+    let mut send = |_, stream: &mut TcpStream, response: &str| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    };
+    // An aborted probe (no complete headers) must neither consume a response
+    // nor count as a dropped chat connection.
+    let (mut client, mut server) = connect();
+    client.write_all(b"GET /v1/").unwrap();
+    drop(client);
+    let outcome = serve_connection(&mut server, 0, &responses, &heads, &bodies, |_, s, r| send(0, s, r));
+    assert!(!outcome.response && !outcome.dropped);
+
+    // A complete /models probe gets its own response without consuming one.
+    let (mut client, mut server) = connect();
+    client
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: fixture\r\n\r\n")
+        .unwrap();
+    let outcome = serve_connection(&mut server, 0, &responses, &heads, &bodies, |_, s, r| send(0, s, r));
+    assert!(!outcome.response && !outcome.dropped);
+    drop(client);
+
+    // The next complete chat request still receives scripted response 0.
+    let (mut client, mut server) = connect();
+    client
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+    let outcome = serve_connection(&mut server, 0, &responses, &heads, &bodies, |idx, s, r| send(idx, s, r));
+    assert!(outcome.response && !outcome.dropped);
+    drop(client);
+    assert_eq!(heads.lock().unwrap().len(), 1);
+    assert_eq!(bodies.lock().unwrap().len(), 1);
 }
 
 #[test]

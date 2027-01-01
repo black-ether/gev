@@ -101,6 +101,10 @@ impl Destination for FaultFiles {
         self.files.close_sidecar(file)
     }
 
+    fn prepare_finish(&mut self) {
+        self.files.prepare_finish()
+    }
+
     fn events(&mut self) -> &mut dyn Write {
         self
     }

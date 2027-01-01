@@ -15,6 +15,7 @@ pub enum RecordingStatus {
 pub struct RecordingClose {
     logger: Weak<AiLogger>,
     done: Receiver<bool>,
+    finished: Arc<AtomicBool>,
     errors: Arc<AtomicU64>,
     first_error: super::FirstError,
 }
@@ -35,6 +36,21 @@ impl RecordingClose {
         let deadline = deadline.min(Instant::now() + Duration::from_millis(100));
         self.begin_close();
         self.wait(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Wait for the sole writer to signal completion without consuming the
+    /// receipt. Hosts/tests use this to observe completion before taking the
+    /// 100 ms capped close wait.
+    pub fn wait_finished(&self, deadline: Instant) -> bool {
+        loop {
+            if self.finished.load(Ordering::Acquire) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The host begins close before sharing its remaining wait with this receipt.
@@ -155,6 +171,7 @@ pub(super) fn attach(
     let receipt = RecordingClose {
         logger: Arc::downgrade(&logger),
         done: pipe.done,
+        finished: pipe.finished,
         errors,
         first_error,
     };

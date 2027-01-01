@@ -144,7 +144,6 @@ fn exercise(at: Point, busy: &'static AtomicBool) {
             })
             .map(drop)
         },
-        Instant::elapsed,
     )
     .unwrap();
     let (log, receipt) = state::attach(&new_session_id(), pipe, errors, Arc::default(), || {
@@ -377,8 +376,8 @@ fn concurrent_private_creation_and_live_readers() {
                     assert_eq!(std::fs::read(dir.join("events.jsonl")).unwrap(), b"{}\n");
                     let opened = files.create_sidecar("live.txt").unwrap();
                     for f in [
-                        files.native.parent(),
-                        &files.payloads,
+                        files.native.as_ref().unwrap().parent(),
+                        files.payloads.as_ref().unwrap(),
                         &files.events,
                         &opened,
                     ] {

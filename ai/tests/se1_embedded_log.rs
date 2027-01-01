@@ -413,24 +413,18 @@ fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
 }
 
 /// Close the embedded recording and require `Complete`, waiting for
-/// the drain worker to flush first. Production `close()` caps its
-/// wait at 100 ms by design; on a slow runner the worker can need
-/// longer than that to publish the queued units, which made these
-/// tests fail with `Timeout` on macos-15-intel despite every event
-/// arriving intact. Begin the close, poll for the flushed
-/// `session_end` row with a generous deadline, then collect the
-/// receipt — the expected-events assertions after each call are
-/// unchanged.
+/// the drain worker to signal completion first. Production `close()`
+/// caps its wait at 100 ms by design; observe completion with a
+/// generous deadline, then collect the already-completed receipt.
 fn close_complete(
     close: gev_ai::ailog::RecordingClose,
-    logger: &AiLogger,
+    _logger: &AiLogger,
 ) {
     close.begin_close();
-    wait_until("recording flush (session_end row)", Duration::from_secs(20), || {
-        std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
-            .map(|text| text.contains("\"kind\":\"session_end\"") || text.contains("\"kind\": \"session_end\""))
-            .unwrap_or(false)
-    });
+    assert!(
+        close.wait_finished(Instant::now() + Duration::from_secs(20)),
+        "recording writer did not signal completion"
+    );
     let first_error = close.first_error();
     assert_eq!(
         close.close(Instant::now() + Duration::from_secs(2)),
