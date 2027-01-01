@@ -1380,7 +1380,9 @@ impl Session {
             && self
                 .schedule_in_flight
                 .as_ref()
-                .is_none_or(|submission| submission.slot.is_none());
+                .is_none_or(|submission| {
+                    submission.slot.is_none() && batch.next_slot == batch.slots.len()
+                });
         if drained {
             if batch.next_slot < batch.slots.len() {
                 // One edit per poll lets the host observe cancellation between
@@ -1578,7 +1580,7 @@ impl Session {
         );
     }
 
-    fn advance_schedule(&mut self, outcomes: &mut Vec<Outcome>) {
+    pub(super) fn poll_schedule_result(&mut self, outcomes: &mut Vec<Outcome>) {
         if let Some(in_flight) = &self.schedule_in_flight {
             let result = match in_flight.result.try_recv() {
                 Ok(result) => result,
@@ -1617,7 +1619,26 @@ impl Session {
                         &format!("outcome unconfirmed. Check `gev jobs` before requesting another submission ({reason})"), outcomes,
                     ),
                 }
+            } else {
+                // The cancelled slot is already terminal. Report late outcomes
+                // to the host without attaching them to a subsequent turn.
+                match result {
+                    Ok(receipt) => outcomes.push(Outcome::ScheduleAccepted(receipt)),
+                    Err(ScheduleError::Unconfirmed(reason)) => {
+                        let reason = self.diagnostic_field(&reason, 512).text;
+                        outcomes.push(Outcome::Notice(format!(
+                            "Cancelled schedule submission outcome unconfirmed. Check `gev jobs` before requesting another submission ({reason})"
+                        )));
+                    }
+                    Err(ScheduleError::Failed(_)) => {}
+                }
             }
+        }
+    }
+
+    fn advance_schedule(&mut self, outcomes: &mut Vec<Outcome>) {
+        if self.schedule_in_flight.is_some() {
+            return;
         }
         let Some((slot, request)) = self
             .pending_batch

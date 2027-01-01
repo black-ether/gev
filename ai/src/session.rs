@@ -3272,6 +3272,7 @@ impl Session {
         // Live execution terminal results and follow-up dispatch
         // can complete even with no provider request streaming.
         self.poll_execution_result(&mut outcomes);
+        self.poll_schedule_result(&mut outcomes);
         if self.pending_batch.is_some()
             && self.advance_native_batch(&mut outcomes) == PollEnd::Finished
         {

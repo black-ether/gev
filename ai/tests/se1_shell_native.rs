@@ -624,6 +624,83 @@ fn schedule_disabled_and_unsolicited_calls_have_no_side_effect() {
 }
 
 #[test]
+fn edit_waits_for_cancelled_turn_schedule_and_reports_its_outcome() {
+    use gev_ai::schedule::{ScheduleError, ScheduleKind, ScheduleReceipt, ScheduleTrigger};
+    use std::sync::mpsc;
+
+    for settlement in [
+        Ok(ScheduleReceipt {
+            job_id: "late-job".into(),
+            trigger: ScheduleTrigger::Once { delay: 10 },
+            action: ScheduleKind::Tada,
+        }),
+        Err(ScheduleError::Unconfirmed("lost response".into())),
+    ] {
+        let accepted = settlement.is_ok();
+        let tmp = TempDir::new("edit-after-cancelled-schedule");
+        let path = tmp.0.join("fixture.txt");
+        std::fs::write(&path, "before").unwrap();
+        let stub = start_stub(vec![
+            tool_reply(
+                &[schedule_call(0, "schedule", r#"{"delay":10,"action":"tada"}"#)],
+                "",
+                (0, 0),
+            ),
+            tool_reply(
+                &[edit_call(0, "edit", "fixture.txt", "before", "after")],
+                "",
+                (0, 0),
+            ),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false);
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
+        session.enable_embedded_cli_edits();
+        let (submitted, requests) = mpsc::channel();
+        session
+            .attach_schedule_submitter(Arc::new(move |_, _, cancelled| {
+                let (finish, result) = mpsc::channel();
+                submitted.send((cancelled, finish)).unwrap();
+                Ok(result)
+            }))
+            .unwrap();
+        assert_eq!(send(&mut session, &cfg, "schedule"), SendOutcome::Dispatched);
+        let mut submission = None;
+        drive_until(&mut session, |_| {
+            submission = requests.try_recv().ok();
+            submission.is_some()
+        });
+        let (cancelled, finish) = submission.unwrap();
+        session.cancel();
+        assert!(cancelled.load(Ordering::Acquire));
+
+        assert_eq!(send(&mut session, &cfg, "edit"), SendOutcome::Dispatched);
+        drive_until(&mut session, |outcomes| {
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                Outcome::AnswerCompleted { disposition: AnswerDisposition::ToolBatch, .. }
+            ))
+        });
+        assert!(session.poll().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+
+        finish.send(settlement).unwrap();
+        let outcomes = wait_turn_end(&mut session);
+        let reported = outcomes.iter().position(|outcome| match outcome {
+            Outcome::ScheduleAccepted(receipt) => accepted && receipt.job_id == "late-job",
+            Outcome::Notice(text) => !accepted && text.contains("outcome unconfirmed")
+                && text.contains("gev jobs") && text.contains("lost response"),
+            _ => false,
+        }).expect("late schedule outcome");
+        let edited = outcomes.iter().position(|outcome| matches!(
+            outcome, Outcome::NativeToolSettled { status: gev_ai::client::ToolStatus::Succeeded, .. }
+        )).expect("edit settled");
+        assert!(reported < edited);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+    }
+}
+
+#[test]
 fn schedule_cancellation_signals_the_worker_and_never_starts_queued_calls() {
     use std::sync::mpsc;
 
@@ -663,6 +740,10 @@ fn schedule_cancellation_signals_the_worker_and_never_starts_queued_calls() {
     session.cancel();
     assert!(cancelled.load(Ordering::Acquire));
     drop(finish);
+    assert!(matches!(
+        session.poll().as_slice(),
+        [Outcome::Notice(text)] if text.contains("outcome unconfirmed")
+    ));
     assert!(session.poll().is_empty());
     assert!(requests.try_recv().is_err());
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
