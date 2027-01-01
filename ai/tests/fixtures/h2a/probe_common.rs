@@ -112,15 +112,21 @@ fn open_console_device(name: &str) -> String {
 }
 
 fn console_process_count() -> String {
-    let mut processes = [0u32; 16];
-    unsafe { SetLastError(0) };
-    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as Dword) };
-    if count == 0 {
-        format!("err:{}", unsafe { GetLastError() })
-    } else if count as usize > processes.len() {
-        format!("overflow:{count}")
-    } else {
-        count.to_string()
+    let mut processes = vec![0u32; 16];
+    loop {
+        unsafe { SetLastError(0) };
+        let count =
+            unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as Dword) };
+        if count == 0 {
+            return format!("err:{}", unsafe { GetLastError() });
+        }
+        if count as usize <= processes.len() {
+            return count.to_string();
+        }
+        // GetConsoleProcessList returns the required entry count when the
+        // buffer is too small; resize and query again so large shared
+        // consoles still report their real numeric count.
+        processes.resize(count as usize, 0);
     }
 }
 
