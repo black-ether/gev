@@ -855,6 +855,42 @@ impl AiLogger {
         }
     }
 
+    pub(crate) fn edit_applied(
+        &self,
+        turn: u64,
+        name: &str,
+        mut fields: serde_json::Value,
+        diff: Option<&str>,
+    ) {
+        match &self.storage {
+            Storage::Embedded(p) => p.edit_applied(turn, name, &fields, diff),
+            Storage::Sync(inner) => {
+                let mut inner = inner.lock().unwrap();
+                fields["payload"] = serde_json::Value::Null;
+                let status = match embedded::scrub_diff(&inner.secrets, diff) {
+                    Ok((bytes, redactions)) => {
+                        let written = Self::write_payload_bytes(
+                            &mut inner, &self.dir, name, &bytes, redactions > 0,
+                        ).written;
+                        if written {
+                            fields["payload"] = format!("payloads/{name}").into();
+                            if redactions > 0 {
+                                fields["redacted"] = true.into();
+                                fields["redactions"] = redactions.into();
+                            }
+                            "stored"
+                        } else {
+                            "write_failure"
+                        }
+                    }
+                    Err(cause) => cause,
+                };
+                fields["diff_status"] = status.into();
+                Self::write_event(&mut inner, &self.session_id, "edit_applied", fields);
+            }
+        }
+    }
+
     fn synchronous(&self) -> &Mutex<Inner> {
         match &self.storage {
             Storage::Sync(inner) => inner,
@@ -2354,6 +2390,27 @@ mod tests {
         }
         let dir = logger.session_dir().to_path_buf();
         (logger, dir, base)
+    }
+
+    #[test]
+    fn synchronous_edit_sidecars_bound_scrubbed_text_and_report_storage_failure() {
+        let (log, dir, _base) = temp_logger(Some("qq"));
+        let fields = serde_json::json!({"write_ordinal": 1});
+        log.edit_applied(1, "stored.diff", fields.clone(), Some("+qq\n"));
+        let oversized_after_scrubbing = "qq".repeat(128 * 1024);
+        log.edit_applied(1, "cap.diff", fields.clone(), Some(&oversized_after_scrubbing));
+        std::fs::create_dir(dir.join("payloads/blocked.diff")).unwrap();
+        log.edit_applied(1, "blocked.diff", fields, Some("+text\n"));
+        let rows = read_events(&dir);
+        let edits: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
+        assert_eq!(edits.len(), 3);
+        assert_eq!(edits[0]["diff_status"], "stored");
+        assert_eq!(edits[0]["redacted"], true);
+        assert_eq!(std::fs::read_to_string(dir.join("payloads/stored.diff")).unwrap(), "+[redacted]\n");
+        assert_eq!(edits[1]["diff_status"], "omitted_size");
+        assert_eq!(edits[2]["diff_status"], "write_failure");
+        assert!(edits[1]["payload"].is_null() && edits[2]["payload"].is_null());
+        assert!(!dir.join("payloads/cap.diff").exists());
     }
 
     fn read_events(dir: &Path) -> Vec<serde_json::Value> {

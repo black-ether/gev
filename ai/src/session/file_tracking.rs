@@ -26,6 +26,15 @@ pub enum FileChangeClassification {
 /// Alternate name for [`FileChangeClassification`].
 pub type FileChangeKind = FileChangeClassification;
 
+/// How a file change was attributed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeSource {
+    #[default]
+    ObservedWorktree,
+    DirectEdit,
+}
+
 /// One file's change across a batch, as plain data.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileChange {

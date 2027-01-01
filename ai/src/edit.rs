@@ -1,6 +1,8 @@
 //! Exact replacement in one existing file. The caller supplies the pinned base.
 
 mod diagnostic;
+mod evidence;
+pub(crate) use evidence::DIFF_LIMIT;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -14,6 +16,14 @@ use crate::client::ExactEdit;
 use crate::client::Replacement;
 
 pub(crate) use diagnostic::refusal as bounded_refusal;
+pub(crate) fn summary_path(path: &str) -> String {
+    if path.chars().any(char::is_control) {
+        diagnostic::display_path(Path::new(path))
+    } else {
+        path.to_owned()
+    }
+}
+
 const MATCH_LIMIT: usize = 5;
 
 /// The exact bytes validated and committed, available to a subsequent recorder.
@@ -22,6 +32,7 @@ pub(crate) struct AppliedEdit {
     pub(crate) path: PathBuf,
     pub(crate) before: Vec<u8>,
     pub(crate) after: Vec<u8>,
+    spans: Vec<(Range<usize>, Range<usize>)>,
 }
 
 impl AppliedEdit {
@@ -52,16 +63,17 @@ impl ExactEdit {
     ) -> Result<AppliedEdit, String> {
         self.validate_pair_count()?;
         let target = target::Snapshot::read(&self.path, base)?;
-        let after = self.replacement_bytes(&target.path, &target.bytes)?;
+        let (after, spans) = self.replacement_bytes(&target.path, &target.bytes)?;
         let (path, before) = target.commit(&after, write, before_recheck)?;
         Ok(AppliedEdit {
             path,
             before,
             after,
+            spans,
         })
     }
 
-    fn replacement_bytes(&self, path: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    fn replacement_bytes(&self, path: &Path, bytes: &[u8]) -> Result<Splice, String> {
         let text = std::str::from_utf8(bytes).map_err(|error| {
             diagnostic::file_refusal(
                 path,
@@ -150,6 +162,8 @@ fn occurrences(text: &str, needle: &str) -> Vec<usize> {
     hits
 }
 
+type Splice = (Vec<u8>, Vec<(Range<usize>, Range<usize>)>);
+
 /// Map sorted normalized boundaries back to raw byte boundaries with one
 /// forward pass. A CRLF maps to one byte and can never be split by a span.
 fn splice(
@@ -157,7 +171,8 @@ fn splice(
     raw: &str,
     spans: &[(Range<usize>, usize)],
     news: &[Cow<'_, str>],
-) -> Vec<u8> {
+) -> Splice {
+    let mut changed = Vec::with_capacity(spans.len());
     let mut out = Vec::with_capacity(text.len());
     out.extend_from_slice(&text.as_bytes()[..text.len() - raw.len()]);
     let mut crlf = raw
@@ -177,6 +192,7 @@ fn splice(
         let start = raw_offset(span.start);
         let end = raw_offset(span.end);
         out.extend_from_slice(&raw.as_bytes()[last..start]);
+        let output_start = out.len();
         let mut matched = raw[start..end]
             .split_inclusive('\n')
             .filter(|line| line.ends_with('\n'))
@@ -197,10 +213,12 @@ fn splice(
                 out.extend_from_slice(line.as_bytes());
             }
         }
+        let bom = text.len() - raw.len();
+        changed.push((start + bom..end + bom, output_start..out.len()));
         last = end;
     }
     out.extend_from_slice(&raw.as_bytes()[last..]);
-    out
+    (out, changed)
 }
 
 fn dominant_ending(raw: &str) -> &'static [u8] {

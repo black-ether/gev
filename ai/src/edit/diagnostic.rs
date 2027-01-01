@@ -69,11 +69,13 @@ pub(super) fn validation(
     let mut extra_locations = String::new();
     for (index, failure) in failures.iter().enumerate() {
         let Some(failure) = failure else { continue };
-        let _ = write!(summary, "edits[{index}] ");
+        if !matches!(failure, Failure::Missing) {
+            let _ = write!(summary, "edits[{index}] ");
+        }
         match failure {
             Failure::Missing => {
                 miss.get_or_insert(index);
-                summary.push_str("not found.");
+                let _ = write!(summary, "Edit {}: not found.", index + 1);
             }
             Failure::Empty => summary.push_str("has empty old. Anchor it on surrounding text."),
             Failure::Bom => summary.push_str("starts old with a BOM. Omit the leading BOM."),
@@ -148,7 +150,9 @@ pub(super) fn validation(
         }
     }
     if let Some(index) = miss {
-        let _ = writeln!(summary, "Closest-block details for edits[{index}].");
+        if failures.iter().flatten().count() > 1 {
+            let _ = writeln!(summary, "Closest-block details for Edit {}.", index + 1);
+        }
         let detail = closest(file, &olds[index], LIMIT - summary.len());
         summary.push_str(&detail);
     }
@@ -564,11 +568,7 @@ fn closest(file: &str, old: &str, budget: usize) -> String {
 impl Evidence<'_> {
     fn render(&self, file: &str, budget: usize, exhausted: bool) -> String {
         let last = self.line + self.rows.saturating_sub(1);
-        let mut message = if self.line == last {
-            format!("Closest block found at line {}.\n", self.line)
-        } else {
-            format!("Closest block found at lines {}–{last}.\n", self.line)
-        };
+        let mut message = String::new();
         if exhausted || self.limited {
             message.push_str("Closest-block search reached a candidate or comparison limit.\n");
         }
@@ -618,12 +618,17 @@ impl Evidence<'_> {
             }
             None => message.push_str("The line span or its final newline differs.\n"),
         }
-        let block_header = if block.ends_with('\n') {
-            "File block (includes final newline):\n"
+        let location = if self.line == last {
+            format!("line {}", self.line)
         } else {
-            "File block (exclude the separator newline before End file block):\n"
+            format!("lines {}–{last}", self.line)
         };
-        let block_footer = "End file block. Retry with old copied from the file block.";
+        let block_header = format!("Closest block, {location} (may not be your target):\n");
+        let block_footer =
+            "If this is the code you meant, copy old from it. Otherwise reread the file.";
+        if !block.ends_with('\n') {
+            message.push_str("The closest block does not include its separator newline.\n");
+        }
         let separator = if block.ends_with('\n') { "" } else { "\n" };
         if self.anchored
             && !self.limited
@@ -638,11 +643,15 @@ impl Evidence<'_> {
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
         {
-            message.push_str(block_header);
-            message.push_str(block);
-            message.push_str(separator);
-            message.push_str(block_footer);
+            let mut suggested = block_header;
+            suggested.push_str(block);
+            suggested.push_str(separator);
+            suggested.push_str(block_footer);
+            suggested.push('\n');
+            suggested.push_str(&message);
+            return suggested;
         } else {
+            let _ = writeln!(message, "Closest candidate near {location}.");
             let label = "Escaped excerpt (… marks truncation):\n";
             if excerpt.is_empty() {
                 let _ = writeln!(

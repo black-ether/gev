@@ -100,10 +100,12 @@ fn file_changes(
         .iter()
         .filter_map(|outcome| match outcome {
             Outcome::FileChanges {
+                source: gev_ai::session::FileChangeSource::ObservedWorktree,
                 batch_id,
                 turn_id,
                 request_id,
                 files,
+                ..
             } => Some((*batch_id, *turn_id, *request_id, files.clone())),
             _ => None,
         })
@@ -135,25 +137,84 @@ fn file_tracking_closes_and_reopens_at_edit_barriers() {
         reply_one("done"),
     ]);
     let cfg = config(&tmp, &stub.base_url, true);
-    let before = root.join("before.txt");
-    let after = root.join("after.txt");
+    let before = root.join("edit.txt");
+    let after = before.clone();
+    let logger = make_logger(&tmp);
     let executor = Arc::new(FileTrackingExecutor::new(vec![
-        Box::new(move || std::fs::write(before, "before\n").unwrap()),
-        Box::new(move || std::fs::write(after, "after\n").unwrap()),
+        Box::new(move || std::fs::write(before, "original\nfrom shell\n").unwrap()),
+        Box::new(move || {
+            assert_eq!(std::fs::read_to_string(&after).unwrap(), "changed\nextra\nfrom shell\n");
+            std::fs::write(after, "original\n").unwrap();
+        }),
+    ]));
+    let mut session = shell_session(&cfg, scope(&repo, shell_file(&tmp)), Some(logger.clone()), Some(executor));
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    let changes = file_changes(&outcomes);
+    assert_eq!(std::fs::read_to_string(root.join("edit.txt")).unwrap(), "original\n");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].3.len(), 1);
+    assert_eq!(changes[0].3[0].path, "edit.txt");
+    assert_eq!((changes[0].3[0].added_lines, changes[0].3[0].removed_lines), (1, 0));
+    assert_eq!(changes[1].3.len(), 1);
+    assert_eq!(changes[1].3[0].path, "edit.txt");
+    assert_eq!((changes[1].3[0].added_lines, changes[1].3[0].removed_lines), (1, 3));
+
+    let records = events(&logger);
+    let ledger: Vec<_> = records.iter().filter(|e| {
+        matches!(e["kind"].as_str(), Some("file_changes" | "edit_applied"))
+    }).collect();
+    assert_eq!(ledger.len(), 3);
+    for (row, ordinal) in [(ledger[0], 1), (ledger[2], 2)] {
+        assert_eq!(row["source"], "observed_worktree");
+        assert_eq!(row["shell_segment_ordinal"], ordinal);
+        assert_eq!(row["batch_id"], ledger[1]["batch_id"]);
+        assert_eq!(row["files"][0]["path"], "edit.txt");
+        assert!(row["files"][0].get("source").is_none());
+    }
+    assert_eq!(ledger[1]["source"], "direct_edit");
+    assert_eq!(ledger[1]["added_lines"], 2);
+    assert_eq!(ledger[1]["removed_lines"], 1);
+}
+
+#[test]
+fn snapshot_failure_disables_only_its_shell_segment() {
+    if !git_available() {
+        return;
+    }
+    let repo = TempDir::new("file-tracking-initial-snapshot-failure");
+    let root = repo.0.path();
+    init_git_repo(root);
+    // The first baseline fails because HEAD does not exist yet.
+    std::fs::write(root.join("edit.txt"), "before\n").unwrap();
+    let tmp = TempDir::new("file-tracking-snapshot-config");
+    let stub = start_stub(vec![
+        tool_reply(&[
+            native_call(0, "initial", r#"{"command":"initial"}"#),
+            edit_call(1, "edit", "edit.txt", "before", "after"),
+            native_call(2, "tracked", r#"{"command":"tracked"}"#),
+        ], "", (0, 0)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let initial = root.to_owned();
+    let later = root.join("later.txt");
+    let executor = Arc::new(FileTrackingExecutor::new(vec![
+        Box::new(move || commit_git_repo(&initial, "first HEAD")),
+        Box::new(move || std::fs::write(later, "tracked\n").unwrap()),
     ]));
     let mut session = shell_session(&cfg, scope(&repo, shell_file(&tmp)), None, Some(executor));
     session.enable_embedded_cli_edits();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let changes = file_changes(&wait_turn_end(&mut session));
-    assert_eq!(
-        std::fs::read_to_string(root.join("edit.txt")).unwrap(),
-        "changed\nextra\n"
-    );
-    assert_eq!(changes.len(), 2);
-    assert_eq!(changes[0].3.len(), 1);
-    assert_eq!(changes[0].3[0].path, "before.txt");
-    assert_eq!(changes[1].3.len(), 1);
-    assert_eq!(changes[1].3[0].path, "after.txt");
+    let outcomes = wait_turn_end(&mut session);
+    let observed = file_changes(&outcomes);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].3.len(), 1);
+    assert_eq!(observed[0].3[0].path, "later.txt");
+    assert!(outcomes.iter().any(|row| matches!(row, Outcome::FileChanges {
+        shell_segment_ordinal: Some(2), ..
+    })));
 }
 
 #[test]

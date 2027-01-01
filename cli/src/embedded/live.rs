@@ -17,7 +17,7 @@ use gev_ai::display::reasoning_paragraphs;
 use unicode_width::UnicodeWidthChar;
 use gev_ai::exec::ExecutionId;
 use gev_ai::session::{
-    FileChange, FileChangeClassification, Outcome, Session, TurnSummary, UsageSums,
+    FileChange, FileChangeClassification, FileChangeSource, Outcome, Session, TurnSummary, UsageSums,
 };
 
 const RESET: &str = "\x1b[0m";
@@ -100,9 +100,13 @@ impl TurnFiles {
     }
 
     fn summary_file_lines(&self) -> Vec<String> {
+        self.labeled_summary_file_lines("files")
+    }
+
+    fn labeled_summary_file_lines(&self, label: &str) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(line) = self.line() {
-            lines.push(line);
+            lines.push(line.replacen("files", label, 1));
         }
         for (kind, names) in [
             ("created", &self.created_names),
@@ -265,6 +269,7 @@ struct TurnDisplay {
     turn_summary: bool,
     log_path: Option<PathBuf>,
     files: TurnFiles,
+    direct_edits: TurnFiles,
 }
 
 impl TurnDisplay {
@@ -278,6 +283,7 @@ impl TurnDisplay {
             turn_summary: true,
             log_path: None,
             files: TurnFiles::default(),
+            direct_edits: TurnFiles::default(),
         }
     }
 
@@ -298,6 +304,7 @@ impl TurnDisplay {
         self.context_window = context_window;
         self.log_path = None;
         self.files = TurnFiles::default();
+        self.direct_edits = TurnFiles::default();
     }
 
     fn set_context_window(&mut self, context_window: Option<u64>) {
@@ -314,9 +321,19 @@ impl TurnDisplay {
             .map(|log| log.session_dir().join("events.jsonl"));
     }
 
-    fn file_rows(&mut self, files: &[FileChange], style: Style) -> Vec<String> {
-        self.files.accumulate(files);
-        file_rows(files, style)
+    fn file_rows(&mut self, source: FileChangeSource, files: &[FileChange], style: Style) -> Vec<String> {
+        match source {
+            FileChangeSource::ObservedWorktree => {
+                self.files.accumulate(files);
+                file_rows(files, style)
+            }
+            FileChangeSource::DirectEdit => {
+                self.direct_edits.accumulate(files);
+                let mut rows = vec![paint(style, "Direct edit".into())];
+                rows.extend(file_rows(files, style));
+                rows
+            }
+        }
     }
 
     fn summary_lines(&self, summary: &TurnSummary, style: Style) -> Vec<String> {
@@ -446,6 +463,9 @@ impl TurnDisplay {
             for line in self.files.summary_file_lines() {
                 lines.push(paint(style, line));
             }
+            for line in self.direct_edits.labeled_summary_file_lines("direct edits") {
+                lines.push(paint(style, line));
+            }
         }
         if let Some(path) = &self.log_path {
             lines.push(paint(style, format!("log {}", path.display())));
@@ -500,7 +520,7 @@ impl PlainDisplay {
 
     pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) -> Vec<String> {
         match outcome {
-            Outcome::FileChanges { files, .. } => self.display.file_rows(files, Style::Plain),
+            Outcome::FileChanges { source, files, .. } => self.display.file_rows(*source, files, Style::Plain),
             Outcome::Checkpoint {
                 first_round,
                 last_round,
@@ -793,9 +813,9 @@ impl LiveRenderer {
                     };
                 }
             }
-            Outcome::FileChanges { files, .. } => {
+            Outcome::FileChanges { source, files, .. } => {
                 self.commit_executions(now);
-                let rows = self.display.file_rows(files, Style::Ansi);
+                let rows = self.display.file_rows(*source, files, Style::Ansi);
                 self.committed.extend(rows);
             }
             Outcome::Checkpoint {
@@ -2299,6 +2319,7 @@ mod tests {
                 r"C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
             )),
             files,
+            direct_edits: TurnFiles::default(),
         };
         assert_eq!(
             display.summary_lines(&summary, Style::Plain),
@@ -2423,6 +2444,8 @@ mod tests {
         let mut display = PlainDisplay::new("Provider", "model", Some(128_000));
         display.display.set_log_path(Some(PathBuf::from("session/events.jsonl")));
         let rows = display.observe_outcome(&Outcome::FileChanges {
+            source: FileChangeSource::ObservedWorktree,
+            shell_segment_ordinal: Some(1),
             batch_id: 1,
             turn_id: 1,
             request_id: 1,
@@ -2461,6 +2484,8 @@ mod tests {
         renderer.apply_outcome(&completed(1, "exited", Some(0), 1200), start);
         renderer.apply_outcome(
             &Outcome::FileChanges {
+                source: FileChangeSource::ObservedWorktree,
+                shell_segment_ordinal: Some(1),
                 batch_id: 1,
                 turn_id: 1,
                 request_id: 1,

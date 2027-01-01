@@ -1039,3 +1039,83 @@ fn r4_configured_key_and_credential_shaped_output_stay_raw_inline_overflow_and_r
     std::env::remove_var(key_env);
 }
 
+
+
+#[test]
+fn edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome() {
+    use gev_ai::ailog::{bootstrap_recording_fixture, RecordingFault, RecordingStatus};
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
+
+    for (case, expected, secret, context, status) in [
+        ("stored", "stored", "credential-canary", "credential-canary".to_owned(), RecordingStatus::Complete),
+        ("blocked", "write_failure", "credential-canary", "credential-canary".to_owned(), RecordingStatus::Degraded),
+        ("cap", "omitted_size", "qq", "qq".repeat(128 * 1024), RecordingStatus::Degraded),
+        ("multiline", "unsafe_to_scrub", "multi\nline", "multi\nline".to_owned(), RecordingStatus::Degraded),
+    ] {
+        let tmp = TempDir::new(case);
+        #[cfg(windows)]
+        let base = tmp.0.join("logs");
+        #[cfg(unix)]
+        let base = tmp.0.canonicalize().unwrap().join("logs");
+        let path = tmp.0.join("edit.txt");
+        let before = format!("old\n{context}");
+        let after = format!("new\n{context}");
+        std::fs::write(&path, &before).unwrap();
+        let make_call = |index, id, old| {
+            let args = serde_json::json!({"path":"edit.txt","edits":[{"old":old,"new":"new"}]});
+            let mut call = native_call(index, id, &args.to_string());
+            call["function"]["name"] = "edit".into();
+            call
+        };
+        let stub = start_stub(vec![
+            tool_reply(&[make_call(0, "success", "old"), make_call(1, "miss", "missing")], "", (0, 0)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false);
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
+        session.enable_embedded_cli_edits();
+        let init = || Some((vec![Some(secret.into())], serde_json::json!({})));
+        let (logger, close) = if case == "blocked" {
+            bootstrap_recording_fixture(&base, session.id(), RecordingFault::failed("sidecar:.diff"), init)
+        } else {
+            gev_ai::ailog::bootstrap_embedded_logger(&base, session.id(), init)
+        }.unwrap();
+        session.attach_logger(logger.clone()).unwrap();
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        close.begin_close();
+        assert!(close.wait_finished(Instant::now() + Duration::from_secs(20)));
+        assert_eq!(close.close(Instant::now() + Duration::from_secs(2)), status, "{case}");
+        let rows = events(&logger);
+        assert!(events_of(&rows, "file_changes").is_empty(), "{case}");
+        let direct = events_of(&rows, "edit_applied");
+        assert_eq!(direct.len(), 1, "{case}");
+        let direct = direct[0];
+        assert_eq!(direct["diff_status"], expected, "{case}: {direct}");
+        assert_eq!(direct["before_sha256"], gev_ai::ailog::sha256_hex(before.as_bytes()));
+        assert_eq!(direct["after_sha256"], gev_ai::ailog::sha256_hex(after.as_bytes()));
+        assert_eq!(direct["write_ordinal"], 1);
+        let results = events_of(&rows, "native_result");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["invocation_id"], direct["invocation_id"]);
+        assert_eq!(results[0]["status"], "succeeded");
+        assert_eq!(results[1]["status"], "refused");
+        assert_eq!(results[1]["tool"], "edit");
+        assert_eq!(results[1]["error_kind"], "execution");
+        let position = |event: &serde_json::Value| {
+            rows.iter().position(|row| std::ptr::eq(row, event)).unwrap()
+        };
+        assert!(position(direct) < position(results[0]));
+        if case == "stored" {
+            let diff = std::fs::read_to_string(
+                logger.session_dir().join(direct["payload"].as_str().unwrap()),
+            ).unwrap();
+            assert_eq!(direct["redacted"], true);
+            assert!(diff.ends_with("-old\n+new\n [redacted]\n\\ No newline at end of file\n"), "{diff}");
+            assert!(!all_logger_text(&logger).contains(secret));
+        } else {
+            assert!(direct["payload"].is_null());
+        }
+    }
+}

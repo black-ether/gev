@@ -91,7 +91,9 @@ impl Destination for FaultFiles {
     type Sidecar = File;
 
     fn create_sidecar(&mut self, name: &str) -> io::Result<File> {
-        if self.fault.point == "sidecar" {
+        if self.fault.point == "sidecar"
+            || self.fault.point.strip_prefix("sidecar:").is_some_and(|suffix| name.ends_with(suffix))
+        {
             self.fault.hit()?;
         }
         self.files.create_sidecar(name)

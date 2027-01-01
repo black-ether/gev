@@ -303,7 +303,10 @@ fn schema_key(s: &str) -> bool {
             | "ordinal" | "provider_index" | "provider_call_id" | "invocation_id"
             | "execution_id" | "status" | "slot_count" | "error_kind" | "raw_omitted"
             | "batch_id" | "files" | "classification" | "added_lines"
-            | "removed_lines" | "binary"
+            | "removed_lines" | "binary" | "source" | "shell_segment_ordinal"
+            | "write_ordinal" | "supplied_path" | "resolved_path" | "replacement_count"
+            | "before_bytes" | "after_bytes" | "before_sha256" | "after_sha256"
+            | "tool"
             | "artifact_status" | "artifact" | "path" | "persisted_bytes"
             | "persisted_lines" | "available_start_line" | "available_end_line"
             | "last_line_partial" | "omitted_start_line" | "omitted_end_line"
@@ -339,11 +342,29 @@ pub(super) enum Payload<'a> {
     Request(&'a Value, &'a [u8]),
     Response(&'a str, &'a str, bool, Option<&'a NativeResponseRecord>, Option<&'a Narration>),
     Wire(&'a [u8]),
+    Diff(Option<&'a str>),
 }
 
 impl Payload<'_> {
+    fn omission(&self, snapshot: &Snapshot) -> Option<&'static str> {
+        if let Self::Diff(text) = self {
+            if text.is_none_or(|text| text.len() > crate::edit::DIFF_LIMIT) {
+                return Some("omitted_size");
+            }
+            // Diff prefixes and newline normalization can split credentials
+            // that span lines. Withhold the sidecar when literal scrubbing
+            // cannot cover those transformations.
+            if snapshot.patterns.iter().any(|secret| secret.contains(['\r', '\n'])) {
+                return Some("unsafe_to_scrub");
+            }
+        }
+        None
+    }
+
     fn project(&self, e: &mut Encoder) -> Result {
         match self {
+            Self::Diff(Some(text)) => e.string(text, false),
+            Self::Diff(None) => Err(BAD.into()),
             Self::Request(v, wire) => {
                 e.request = true;
                 if wire.len() > 3 * MIB {
@@ -429,17 +450,30 @@ impl Event<'_> {
         } else {
             "payload"
         };
+        let is_diff = matches!(self.side, Some((_, Payload::Diff(_))));
+        let mut omitted = None;
         let mut payload = None;
         if let Some((name, body)) = &self.side {
-            let mut n = Counter::default();
+            let mut n = if is_diff {
+                Counter(0, crate::edit::DIFF_LIMIT)
+            } else {
+                Counter::default()
+            };
             let mut e = Encoder::new(&mut n, snapshot);
-            if body.project(&mut e).is_ok() {
-                let hits = e.hits;
-                let len = match body {
-                    Payload::Request(_, wire) | Payload::Wire(wire) if hits == 0 => wire.len(),
-                    _ => n.0,
-                };
-                payload = Some((*name, body, len, hits));
+            omitted = body.omission(snapshot);
+            if omitted.is_none() {
+                match body.project(&mut e) {
+                    Ok(()) => {
+                        let hits = e.hits;
+                        let len = match body {
+                            Payload::Request(_, wire) | Payload::Wire(wire) if hits == 0 => wire.len(),
+                            _ => n.0,
+                        };
+                        payload = Some((*name, body, len, hits));
+                    }
+                    Err(error) if is_diff => omitted = Some(diff_projection_failure(error)),
+                    Err(_) => {}
+                }
             }
         }
         for reduced in [false, true] {
@@ -473,6 +507,9 @@ impl Event<'_> {
                     prefix(&mut u, reduced).ok()?;
                     u.success = u.data.len();
                     write!(u, ",\"{key}\":\"payloads/{name}\"").ok()?;
+                    if is_diff {
+                        u.write_all(b",\"diff_status\":\"stored\"").ok()?;
+                    }
                     if changes > 0 {
                         u.write_all(b",\"redacted\":true").ok()?
                     }
@@ -489,6 +526,9 @@ impl Event<'_> {
                     finish(&mut u, hits.saturating_add(changes)).ok()?;
                     u.failure = u.data.len();
                     write!(u, ",\"{key}\":null,\"payload_omitted\":\"storage\",\"payload_status\":\"write_failure\"").ok()?;
+                    if is_diff {
+                        u.write_all(b",\"diff_status\":\"write_failure\"").ok()?;
+                    }
                     finish(&mut u, hits).ok()?;
                     return Some((u, reduced));
                 }
@@ -497,12 +537,15 @@ impl Event<'_> {
                 prefix(&mut u, reduced).ok()?;
                 if self.side.is_some() {
                     u.omitted = true;
-                    let cause = match payload {
+                    let cause = omitted.unwrap_or_else(|| match payload {
                         None => "unsafe_or_oversized",
                         Some((_, _, len, _)) if len + base > 3 * MIB => "omitted_size",
                         _ => "queue_pressure",
-                    };
-                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"unavailable\",\"payload_status\":\"{cause}\"").ok()?
+                    });
+                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"unavailable\",\"payload_status\":\"{cause}\"").ok()?;
+                    if is_diff {
+                        write!(u, ",\"diff_status\":\"{cause}\"").ok()?;
+                    }
                 }
                 finish(&mut u, hits).ok()?;
                 u.failure = u.data.len();
@@ -512,6 +555,35 @@ impl Event<'_> {
         None
     }
 }
+fn diff_projection_failure(error: io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::FileTooLarge {
+        "omitted_size"
+    } else {
+        "unsafe_to_scrub"
+    }
+}
+
+pub(in crate::ailog) fn scrub_diff(
+    secrets: &SecretSet,
+    text: Option<&str>,
+) -> std::result::Result<(Vec<u8>, usize), &'static str> {
+    let body = Payload::Diff(text);
+    if text.is_none() {
+        return Err("omitted_size");
+    }
+    let snapshot = Snapshot::get(secrets).ok_or("unsafe_to_scrub")?;
+    if let Some(cause) = body.omission(&snapshot) {
+        return Err(cause);
+    }
+    let mut count = Counter(0, crate::edit::DIFF_LIMIT);
+    let mut e = Encoder::new(&mut count, &snapshot);
+    body.project(&mut e).map_err(diff_projection_failure)?;
+    let hits = e.hits;
+    let mut bytes = Vec::with_capacity(count.0);
+    body.project(&mut Encoder::new(&mut bytes, &snapshot)).map_err(|_| "unsafe_to_scrub")?;
+    Ok((bytes, hits))
+}
+
 fn finish(u: &mut Unit, hits: usize) -> Result {
     if hits > 0 {
         write!(u, ",\"redactions\":{hits}")?
@@ -522,6 +594,28 @@ fn finish(u: &mut Unit, hits: usize) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diff_preserves_metadata_when_only_the_sidecar_exhausts_credits() {
+        let ledger = Credits::default();
+        let _held = Unit::new(&ledger, Class::Lifecycle, 4 * MIB - 2 * FOOTER - 1024).unwrap();
+        let snapshot = Snapshot::get(&SecretSet::new()).unwrap();
+        let diff = "x".repeat(2048);
+        let event = Event {
+            session: "id",
+            kind: "edit_applied",
+            class: Class::Lifecycle,
+            side: Some(("edit.diff", Payload::Diff(Some(&diff)))),
+        };
+        let (unit, degraded) = event.prepare(&ledger, &snapshot, &|e, _| {
+            e.field("write_ordinal", 1)
+        }).unwrap();
+        assert!(degraded);
+        let row: Value = serde_json::from_slice(&unit.data).unwrap();
+        assert_eq!(row["diff_status"], "queue_pressure");
+        assert_eq!(row["write_ordinal"], 1);
+        assert!(row["payload"].is_null());
+    }
+
     #[test]
     fn scrub_both_alternatives_before_submission() {
         let set = SecretSet::new();

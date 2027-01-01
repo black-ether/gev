@@ -197,6 +197,7 @@ pub(super) struct PendingBatch {
     next_slot: usize,
     edit_committed: bool,
     file_tracking: BatchFileTracking,
+    shell_segment_ordinal: u64,
 }
 
 impl PendingBatch {
@@ -1207,6 +1208,7 @@ impl Session {
             next_slot: 0,
             edit_committed: false,
             file_tracking: BatchFileTracking::Pending,
+            shell_segment_ordinal: 0,
         });
         outcomes.push(Outcome::AnswerCompleted {
             usage: response.usage,
@@ -1314,22 +1316,22 @@ impl Session {
                         }
                     };
                     let invocation = self.pending_batch.as_ref().unwrap().slots[index].invocation;
-                    let captured = if self.pending_batch.as_ref().is_some_and(|batch| {
-                        matches!(batch.file_tracking, BatchFileTracking::Pending)
-                    }) {
-                        let snapshot = Snapshot::capture(&self.worktree_dir());
-                        if let Some(batch) = self.pending_batch.as_mut() {
-                            batch.file_tracking = match snapshot.clone() {
-                                Some(snapshot) => BatchFileTracking::Active(snapshot),
-                                None => BatchFileTracking::Off,
-                            };
-                        }
-                        snapshot.is_some()
-                    } else {
-                        false
-                    };
+                    let first_in_shell_segment = matches!(
+                        self.pending_batch.as_ref().unwrap().file_tracking,
+                        BatchFileTracking::Pending
+                    );
+                    let snapshot = first_in_shell_segment
+                        .then(|| Snapshot::capture(&self.worktree_dir()))
+                        .flatten();
                     match self.start_execution(request, executor, Some(invocation)) {
                         Ok(description) => {
+                            if first_in_shell_segment {
+                                let batch = self.pending_batch.as_mut().unwrap();
+                                batch.shell_segment_ordinal += 1;
+                                batch.file_tracking = snapshot.map_or(
+                                    BatchFileTracking::Off, BatchFileTracking::Active,
+                                );
+                            }
                             self.segments
                                 .record_command(description.command.text.clone());
                             outcomes.push(Outcome::ExecutionStarted {
@@ -1338,13 +1340,6 @@ impl Session {
                             })
                         }
                         Err(reason) => {
-                            if captured {
-                                if let Some(batch) = self.pending_batch.as_mut() {
-                                    if matches!(batch.file_tracking, BatchFileTracking::Active(_)) {
-                                        batch.file_tracking = BatchFileTracking::Pending;
-                                    }
-                                }
-                            }
                             self.refuse_slot(
                                 index,
                                 ToolResultError::Admission,
@@ -1525,7 +1520,8 @@ impl Session {
         let origin = batch.origin.clone();
         let batch_id = batch.batch_id;
         let tracking = std::mem::replace(&mut batch.file_tracking, BatchFileTracking::Pending);
-        self.emit_file_changes(&origin, batch_id, tracking, outcomes);
+        let segment = batch.shell_segment_ordinal;
+        self.emit_file_changes(&origin, batch_id, segment, tracking, outcomes);
 
         // A joined worker, including one from this batch, can still own
         // custody. Refresh so reclaimed and explicitly abandoned rows release
@@ -1543,11 +1539,11 @@ impl Session {
             let call = &self.pending_batch.as_ref().unwrap().calls()[index];
             match &call.decoded_arguments {
                 Ok(NativeArguments::Edit(args)) => match args.apply(Some(&self.worktree_dir())) {
-                    Ok(applied) => (
-                        ToolStatus::Succeeded,
-                        None,
-                        applied.message(args.edits.len()),
-                    ),
+                    Ok(applied) => {
+                        let message = applied.message(args.edits.len());
+                        self.record_applied_edit(index, &applied, outcomes);
+                        (ToolStatus::Succeeded, None, message)
+                    }
                     Err(reason) => (
                         ToolStatus::Refused,
                         Some(ToolResultError::Execution),
@@ -1578,6 +1574,64 @@ impl Session {
             ArtifactStatus::None,
             Some(outcomes),
         );
+    }
+
+    fn record_applied_edit(
+        &mut self,
+        index: usize,
+        applied: &crate::edit::AppliedEdit,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let batch = self.pending_batch.as_ref().unwrap();
+        let call = &batch.calls()[index];
+        let Ok(NativeArguments::Edit(args)) = &call.decoded_arguments else {
+            unreachable!("only a validated edit can commit");
+        };
+        let evidence = applied.evidence(Path::new(&args.path), self.log.is_some());
+        let source = FileChangeSource::DirectEdit;
+        if let Some(log) = &self.log {
+            let invocation = batch.slots[index].invocation;
+            let turn = batch.origin.turn;
+            let request = batch.origin.request;
+            let write_ordinal = 1;
+            let name = format!("t{turn}-r{request}-i{}-w{write_ordinal}.diff", invocation.0);
+            log.edit_applied(turn, &name, serde_json::json!({
+                "source": source,
+                "batch_id": batch.batch_id,
+                "turn_id": turn,
+                "request_id": request,
+                "ordinal": call.ordinal,
+                "provider_index": call.provider_index,
+                "provider_call_id": call.provider_call_id,
+                "invocation_id": invocation,
+                "write_ordinal": write_ordinal,
+                "supplied_path": args.path,
+                "resolved_path": applied.path.to_string_lossy(),
+                "replacement_count": args.edits.len(),
+                "added_lines": evidence.added_lines,
+                "removed_lines": evidence.removed_lines,
+                "before_bytes": applied.before.len(),
+                "after_bytes": applied.after.len(),
+                "before_sha256": ailog::sha256_hex(&applied.before),
+                "after_sha256": ailog::sha256_hex(&applied.after),
+            }), evidence.diff.as_deref());
+        }
+        let files = vec![FileChange {
+            path: crate::edit::summary_path(&args.path),
+            classification: FileChangeClassification::Modified,
+            added_lines: evidence.added_lines as u64,
+            removed_lines: evidence.removed_lines as u64,
+            binary: false,
+        }];
+        self.segments.record_file_changes(source, files.clone());
+        outcomes.push(Outcome::FileChanges {
+            source,
+            shell_segment_ordinal: None,
+            batch_id: batch.batch_id,
+            turn_id: batch.origin.turn,
+            request_id: batch.origin.request,
+            files,
+        });
     }
 
     pub(super) fn poll_schedule_result(&mut self, outcomes: &mut Vec<Outcome>) {
@@ -1972,6 +2026,10 @@ impl Session {
                 "error_kind": error,
                 "artifact_status": artifact_status.as_str(),
             });
+            if batch.calls()[index].name == EDIT_TOOL_NAME {
+                payload["tool"] = EDIT_TOOL_NAME.into();
+                payload["batch_id"] = batch.batch_id.into();
+            }
             if let Some(artifact) = &result.artifact {
                 payload["artifact"] = serde_json::json!(artifact);
             }
@@ -2075,7 +2133,7 @@ impl Session {
         self.record_batch(&batch.origin, batch.slots.len(), "committed");
         let assistant_index = self.history.len();
         self.history.extend([batch.assistant, results]);
-        self.emit_file_changes(&batch.origin, batch_id, file_tracking, outcomes);
+        self.emit_file_changes(&batch.origin, batch_id, batch.shell_segment_ordinal, file_tracking, outcomes);
         if let Some(close) = segment_close {
             self.finish_segment_close(close, Some(assistant_index), outcomes);
         }
@@ -2129,6 +2187,7 @@ impl Session {
         &mut self,
         origin: &RequestOrigin,
         batch_id: u64,
+        shell_segment_ordinal: u64,
         tracking: BatchFileTracking,
         outcomes: &mut Vec<Outcome>,
     ) {
@@ -2142,8 +2201,11 @@ impl Session {
         if files.is_empty() {
             return;
         }
+        let source = FileChangeSource::ObservedWorktree;
         if let Some(log) = &self.log {
             let payload = serde_json::json!({
+                "source": source,
+                "shell_segment_ordinal": shell_segment_ordinal,
                 "batch_id": batch_id,
                 "turn_id": origin.turn,
                 "request_id": origin.request,
@@ -2151,8 +2213,10 @@ impl Session {
             });
             log.native_activity(origin.turn, "file_changes", &payload);
         }
-        self.segments.record_file_changes(files.clone());
+        self.segments.record_file_changes(source, files.clone());
         outcomes.push(Outcome::FileChanges {
+            source,
+            shell_segment_ordinal: Some(shell_segment_ordinal),
             batch_id,
             turn_id: origin.turn,
             request_id: origin.request,

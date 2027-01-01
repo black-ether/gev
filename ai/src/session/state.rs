@@ -158,6 +158,8 @@ pub struct PersistedSegmentTracker {
     pub history_start: usize,
     pub commands: Vec<String>,
     pub file_batches: Vec<Vec<FileChange>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_file_batches: Vec<Vec<FileChange>>,
     pub strip_boundaries: Vec<usize>,
     pub closed: Vec<PersistedClosedSegment>,
     pub usage_anchor: Option<PersistedUsageAnchor>,
@@ -1058,13 +1060,15 @@ mod tests {
         session.segments.apply_projection(&[], &[2]);
         session.segments.observe_usage(Some(88), Some(400));
         session.segments.record_command("git status".into());
-        session.segments.record_file_changes(vec![crate::session::FileChange {
+        session.segments.record_file_changes(crate::session::FileChangeSource::ObservedWorktree, vec![crate::session::FileChange {
             path: "src/lib.rs".into(),
             classification: crate::session::FileChangeClassification::Modified,
             added_lines: 4,
             removed_lines: 2,
             binary: false,
         }]);
+        let observed = session.segments.persisted_snapshot().file_batches[0].clone();
+        session.segments.record_file_changes(crate::session::FileChangeSource::DirectEdit, observed);
         // Leave a pending arm for the next request.
         assert_eq!(session.segments.begin_dispatch(), 6);
         assert_eq!(session.segments.begin_dispatch(), 7);
@@ -1162,6 +1166,12 @@ mod tests {
         );
         assert_eq!(loaded.segment_tracker.commands, vec!["git status"]);
         assert_eq!(loaded.segment_tracker.file_batches.len(), 1);
+        assert_eq!(loaded.segment_tracker.direct_file_batches, loaded.segment_tracker.file_batches);
+        let mut legacy = serde_json::to_value(&loaded.segment_tracker).unwrap();
+        legacy.as_object_mut().unwrap().remove("direct_file_batches");
+        let legacy: PersistedSegmentTracker = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.file_batches, loaded.segment_tracker.file_batches);
+        assert!(legacy.direct_file_batches.is_empty());
         assert_eq!(loaded.trim_tracker.states.len(), 4);
         assert_eq!(loaded.trim_tracker.states["call_pending"], PersistedTrimState::Pending);
         assert!(matches!(

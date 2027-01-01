@@ -253,15 +253,19 @@ impl Write for Unit {
     }
 }
 
-#[derive(Default)]
-struct Counter(usize);
+struct Counter(usize, usize);
+impl Default for Counter {
+    fn default() -> Self {
+        Self(0, 4 * MIB)
+    }
+}
 impl Write for Counter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self
             .0
             .checked_add(bytes.len())
-            .filter(|v| *v <= 4 * MIB)
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .filter(|v| *v <= self.1)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -369,7 +373,6 @@ fn publish(
     } else {
         Ok(())
     };
-    let failed = payload_result.is_err();
     let out = storage.events();
     if let Err((name, error)) = payload_result {
         errors.fetch_add(1, Ordering::Relaxed);
@@ -600,6 +603,7 @@ fn exclusive_private_files() {
 }
 mod encode;
 use encode::*;
+pub(super) use encode::scrub_diff;
 
 mod state;
 #[cfg(feature = "test-support")]
@@ -776,6 +780,11 @@ impl Producer {
     }
     pub(super) fn native_activity(&self, turn: u64, kind: &'static str, fields: &Value) {
         self.submit(kind, Lifecycle, Action::Native(turn), None, |e, _| e.members(fields, 0));
+    }
+
+    pub(super) fn edit_applied(&self, turn: u64, name: &str, fields: &Value, diff: Option<&str>) {
+        self.submit("edit_applied", Lifecycle, Action::Native(turn),
+            Some((name, Payload::Diff(diff))), |e, _| e.members(fields, 0));
     }
 
     pub(super) fn session_resumed(&self) {

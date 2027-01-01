@@ -96,7 +96,7 @@ fn uses_one_snapshot_and_applies_adjacent_spans_in_file_order() {
     let refused = request("fixture.txt", &[("β", "delta"), ("delta", "D")])
         .apply(Some(&dir))
         .unwrap_err();
-    assert!(refused.contains("edits[1] not found"), "{refused}");
+    assert!(refused.contains("Edit 2: not found"), "{refused}");
     assert_eq!(fs::read_to_string(path).unwrap(), "β\r\nB\nC");
     assert_no_stage(&dir);
 }
@@ -119,7 +119,12 @@ fn reports_all_invalid_pairs_and_overlap_indices() {
         .apply(Some(&dir))
         .unwrap_err();
     for index in 0..pairs.len() {
-        assert!(refused.contains(&format!("edits[{index}] ")), "{refused}");
+        let label = if pairs[index].0 == "missing" {
+            "Edit 5: not found.".to_owned()
+        } else {
+            format!("edits[{index}] ")
+        };
+        assert!(refused.contains(&label), "{refused}");
     }
     for expected in [
         "matches 2 times",
@@ -154,7 +159,7 @@ fn caps_the_pair_count_and_reports_every_index_in_a_full_batch() {
         .unwrap_err();
     for index in 0..32 {
         assert!(
-            refused.contains(&format!("edits[{index}] not found.")),
+            refused.contains(&format!("Edit {}: not found.", index + 1)),
             "{refused}"
         );
     }
@@ -293,27 +298,29 @@ fn closest_block_classifies_differences_and_marks_copy_boundaries() {
             .unwrap_err();
         assert!(refused.contains(expected), "{file:?}: {refused}");
         assert!(
-            refused.contains(&format!("{block}End file block")),
+            refused.contains(&format!("{block}If this is the code you meant")),
             "{file:?}: {refused}"
         );
-        assert!(refused.contains("Retry with old copied"), "{refused}");
+        assert!(refused.contains("If this is the code you meant, copy old from it."), "{refused}");
     }
 }
 
 #[test]
 fn closest_block_prefers_shift_recovering_a_trimmed_or_folded_line() {
-    for (old, file, difference, block) in [
+    for (old, file, difference, block, last) in [
         (
             "begin apples section\nexpected middle\nend apples section\n",
             "begin apples section\n    end apples section\nunrelated next line\n",
             "Expected line missing near line 2.",
             "begin apples section\n    end apples section\n",
+            2,
         ),
         (
             "begin apples section\nend apples section\n",
             "begin apples section\nextra line within the block\nEND APPLES SECTION\nunrelated next line\n",
             "Extra file line at line 2.",
             "begin apples section\nextra line within the block\nEND APPLES SECTION\n",
+            3,
         ),
     ] {
         let refused = request("p", &[(old, "replacement")])
@@ -322,7 +329,7 @@ fn closest_block_prefers_shift_recovering_a_trimmed_or_folded_line() {
         assert!(refused.contains(difference), "{refused}");
         assert!(
             refused.contains(&format!(
-                "File block (includes final newline):\n{block}End file block."
+                "Closest block, lines 1–{last} (may not be your target):\n{block}If this is the code you meant"
             )),
             "{refused}"
         );
@@ -336,7 +343,7 @@ fn closest_block_prefers_shift_recovering_a_trimmed_or_folded_line() {
         .unwrap_err();
     assert!(refused.contains("Escaped excerpt"), "{refused}");
     assert!(refused.contains("Reread"), "{refused}");
-    assert!(!refused.contains("Retry with old copied"), "{refused}");
+    assert!(!refused.contains("If this is the code you meant, copy old from it."), "{refused}");
 }
 
 #[test]
@@ -357,7 +364,7 @@ fn closest_block_distinguishes_scoring_boundary_from_eof() {
     );
     assert!(limited.contains("Reread"), "{limited}");
     assert!(!limited.contains("Expected line missing"), "{limited}");
-    assert!(!limited.contains("Retry with old copied"), "{limited}");
+    assert!(!limited.contains("If this is the code you meant, copy old from it."), "{limited}");
 
     let eof = edit
         .replacement_bytes(Path::new("p"), prefix.as_bytes())
@@ -377,11 +384,11 @@ fn diagnostics_cap_evidence_and_distinguish_insufficient_searches() {
         .replacement_bytes(&path, huge.as_bytes())
         .unwrap_err();
     assert!(refused.len() <= 4096);
-    assert!(refused.contains("edits[31] not found."), "{refused}");
+    assert!(refused.contains("Edit 32: not found."), "{refused}");
     assert!(refused.contains("Escaped excerpt"), "{refused}");
     assert!(refused.contains("…"), "{refused}");
     assert!(refused.contains("Reread"), "{refused}");
-    assert!(!refused.contains("Retry with old copied"), "{refused}");
+    assert!(!refused.contains("If this is the code you meant, copy old from it."), "{refused}");
 
     let unrelated = request("p", &[("nothing similar", "replacement")]);
     let refused = unrelated

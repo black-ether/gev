@@ -8,7 +8,7 @@ mod file_tracking;
 pub mod segments;
 pub mod state;
 pub mod tool_trims;
-pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
+pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind, FileChangeSource};
 pub use crate::usage::UsageSums;
 mod observation;
 pub use observation::*;
@@ -364,6 +364,10 @@ pub enum Outcome {
     },
     /// Worktree file changes caused by one drained native shell batch.
     FileChanges {
+        #[serde(default)]
+        source: FileChangeSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell_segment_ordinal: Option<u64>,
         batch_id: u64,
         turn_id: u64,
         request_id: u64,

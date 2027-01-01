@@ -277,12 +277,34 @@ fn edit_proposal(old: &str, new: &str) -> String {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn assert_edit_sidecar(dir: &std::path::Path, before: &[u8], after: &[u8]) {
+    let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!rows.iter().any(|row| row["kind"] == "file_changes"));
+    let edits: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
+    assert_eq!(edits.len(), 1);
+    let edit = edits[0];
+    assert_eq!(edit["diff_status"], "stored");
+    assert_eq!(edit["before_sha256"], gev_ai::ailog::sha256_hex(before));
+    assert_eq!(edit["after_sha256"], gev_ai::ailog::sha256_hex(after));
+    let diff = std::fs::read_to_string(dir.join(edit["payload"].as_str().unwrap())).unwrap();
+    let old = std::str::from_utf8(before).unwrap().trim_end_matches(['\r', '\n']);
+    let new = std::str::from_utf8(after).unwrap().trim_end_matches(['\r', '\n']);
+    assert!(diff.contains(&format!("\n-{old}\n")) && diff.contains(&format!("\n+{new}\n")));
+    assert!(!diff.contains('\r'));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
-    for (flags, shell) in [
-        (&[][..], true),
-        (&["--no-shell"][..], false),
-        (&["--profile", "shell-off"][..], false),
+    for (flags, shell, recording) in [
+        (&[][..], true, true),
+        (&["--no-log"][..], true, false),
+        (&["--no-shell"][..], false, true),
+        (&["--log", "--no-shell"][..], false, true),
+        (&["--profile", "shell-off"][..], false, true),
+        (&["--profile", "shell-unrecorded"][..], true, false),
+        (&["--log", "--profile", "shell-unrecorded"][..], true, true),
     ] {
         let stub = shell_stub(vec![edit_proposal("before\n", "after\n"), sse_reply(REPLY)]);
         let home = shell_home(&stub);
@@ -291,12 +313,17 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             "provider = \"C2 Fixture\"\n[capabilities]\nshell = false\n",
         )
         .unwrap();
+        std::fs::write(
+            home.ai().parent().unwrap().join("profiles/shell-unrecorded.toml"),
+            "provider = \"C2 Fixture\"\nrecording = \"off\"\n[capabilities]\nshell = true\n",
+        ).unwrap();
+        let logs = home.root.join("direct-edit-logs");
         let file = home.root.join("work/edit-fixture.txt");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"before\r\n").unwrap();
         let mut args = flags.to_vec();
         args.push("question");
-        let output = shell_command(&home, &args, &[])
+        let output = shell_command(&home, &args, &[("GEV_AI_LOG_DIR", logs.as_path())])
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -317,6 +344,9 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             .iter()
             .find(|tool| tool["function"]["name"] == "edit")
             .unwrap();
+        assert!(edit["function"]["description"].as_str().unwrap().contains(
+            "check that it is the code you meant before copying old from it",
+        ));
         let parameters = &edit["function"]["parameters"];
         assert_eq!(parameters["required"], serde_json::json!(["path", "edits"]));
         assert_eq!(parameters["additionalProperties"], false);
@@ -342,6 +372,13 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             .as_str()
             .unwrap()
             .contains("Applied 1 exact"));
+        assert!(!result["content"].as_str().unwrap().contains("@@"));
+        assert!(stderr(&output).contains("Direct edit"));
+        let dirs = session_dirs(&logs);
+        assert_eq!(dirs.len(), usize::from(recording), "{flags:?}: {}", stderr(&output));
+        if let Some(dir) = dirs.first() {
+            assert_edit_sidecar(dir, b"before\r\n", b"after\r\n");
+        }
         assert_eq!(stub.dropped(), 0);
     }
 }
@@ -2285,6 +2322,12 @@ fn session_selector_index_prefix_ambiguity_and_delete_whole_dir() {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
+    resume_direct_edit(false);
+    resume_direct_edit(true);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn resume_direct_edit(shell: bool) {
     use std::process::Stdio;
     let stub = shell_stub(vec![
         sse_reply("seed answer"),
@@ -2323,8 +2366,12 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     assert!(ai.contains("stub/alpha-1"));
     std::fs::write(home.ai(), ai.replace("stub/alpha-1", "stub/alpha-2")).unwrap();
 
+    let mut args = vec!["session", "resume", directory_prefix];
+    if !shell {
+        args.push("--no-shell");
+    }
     let mut child = home
-        .command(&["session", "resume", directory_prefix, "--no-shell"], &env)
+        .command(&args, &env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2349,11 +2396,12 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
 
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 3, "seed, local continuation and edit result");
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "after resume");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after resume");
     assert!(bodies[0].contains("stub/alpha-1"));
     let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
-    assert_eq!(follow["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(follow["tools"][0]["function"]["name"], "edit");
+    let tools = follow["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["function"]["name"] == "edit"));
+    assert_eq!(tools.iter().any(|tool| tool["function"]["name"] == "shell"), shell);
     let edit_result: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
     assert!(edit_result["messages"]
         .as_array()
@@ -2382,6 +2430,7 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
         .find(|row| row["kind"] == "session_resumed")
         .expect("session_resumed appended to the existing events.jsonl");
     assert_eq!(resumed["session_id"], id);
+    assert_edit_sidecar(&dir, b"before resume", b"after resume");
     let state_after: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
     assert_eq!(state_after["session_id"], id);
@@ -2392,6 +2441,14 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     let meta_after: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta_after["turns"], 2);
+
+    // Restore the exact old text so replaying the saved call would mutate it.
+    std::fs::write(&file, "before resume").unwrap();
+    let reopened = home.run_with_env(&args, &env);
+    assert_eq!(reopened.status.code(), Some(0), "{}", stderr(&reopened));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before resume");
+    assert_eq!(stub.bodies().len(), 3);
+    assert_edit_sidecar(&dir, b"before resume", b"after resume");
     assert_eq!(stub.dropped(), 0);
 }
 

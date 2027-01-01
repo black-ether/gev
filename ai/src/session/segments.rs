@@ -16,7 +16,7 @@ use std::time::{Duration as StdDuration, SystemTime};
 #[cfg(unix)]
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::file_tracking::FileChange;
+use super::file_tracking::{FileChange, FileChangeSource};
 use super::*;
 use crate::client::{ContextManagement, IntelligentToolResultTrim};
 
@@ -117,6 +117,7 @@ pub(crate) struct ClosedContent {
     pub text: Option<String>,
     pub commands: Vec<String>,
     pub file_batches: Vec<Vec<FileChange>>,
+    pub direct_file_batches: Vec<Vec<FileChange>>,
 }
 
 /// A retained record of one closed segment. `history_start..history_end`
@@ -177,6 +178,7 @@ pub(crate) struct Tracker {
     history_start: usize,
     commands: Vec<String>,
     file_batches: Vec<Vec<FileChange>>,
+    direct_file_batches: Vec<Vec<FileChange>>,
     strip_boundaries: HashSet<usize>,
     closed: Vec<ClosedSegment>,
     usage_anchor: Option<UsageAnchor>,
@@ -197,6 +199,7 @@ impl Tracker {
             history_start: 0,
             commands: Vec::new(),
             file_batches: Vec::new(),
+            direct_file_batches: Vec::new(),
             strip_boundaries: HashSet::new(),
             closed: Vec::new(),
             usage_anchor: None,
@@ -342,9 +345,12 @@ impl Tracker {
         }
     }
 
-    pub(crate) fn record_file_changes(&mut self, files: Vec<FileChange>) {
+    pub(crate) fn record_file_changes(&mut self, source: FileChangeSource, files: Vec<FileChange>) {
         if self.policy.enabled() && !files.is_empty() {
-            self.file_batches.push(files);
+            match source {
+                FileChangeSource::ObservedWorktree => self.file_batches.push(files),
+                FileChangeSource::DirectEdit => self.direct_file_batches.push(files),
+            }
         }
     }
 
@@ -368,6 +374,7 @@ impl Tracker {
             text: close.text,
             commands: std::mem::take(&mut self.commands),
             file_batches: std::mem::take(&mut self.file_batches),
+            direct_file_batches: std::mem::take(&mut self.direct_file_batches),
         };
         self.segment_start_round = close.last_round.saturating_add(1);
         self.history_start = history_len;
@@ -491,6 +498,7 @@ impl Tracker {
             history_start: self.history_start,
             commands: self.commands.clone(),
             file_batches: self.file_batches.clone(),
+            direct_file_batches: self.direct_file_batches.clone(),
             strip_boundaries,
             closed: self
                 .closed
@@ -541,6 +549,7 @@ impl Tracker {
             history_start,
             commands,
             file_batches,
+            direct_file_batches,
             strip_boundaries,
             closed,
             usage_anchor,
@@ -561,6 +570,7 @@ impl Tracker {
             history_start,
             commands,
             file_batches,
+            direct_file_batches,
             strip_boundaries: strip_boundaries.into_iter().collect(),
             closed: closed
                 .into_iter()
@@ -918,9 +928,15 @@ pub(crate) fn index_entry(path: &Path, content: &ClosedContent) -> String {
             ));
         }
     }
-    let files = aggregate_files(&content.file_batches);
-    if !files.is_empty() {
-        entry.push_str("\nfiles: ");
+    for (label, batches) in [
+        ("files", &content.file_batches),
+        ("direct edits", &content.direct_file_batches),
+    ] {
+        let files = aggregate_files(batches);
+        if files.is_empty() {
+            continue;
+        }
+        entry.push_str(&format!("\n{label}: "));
         for (index, (path, added, removed, binary)) in files.iter().enumerate() {
             if index > 0 {
                 entry.push_str(" · ");
@@ -1173,6 +1189,7 @@ mod tests {
             text: text.map(str::to_string),
             commands: Vec::new(),
             file_batches: Vec::new(),
+            direct_file_batches: Vec::new(),
         }
     }
 
@@ -1243,6 +1260,13 @@ mod tests {
                 binary: true,
             },
         ]];
+        closed.direct_file_batches = vec![vec![FileChange {
+            path: "src/main.rs".to_string(),
+            classification: FileChangeClassification::Modified,
+            added_lines: 1,
+            removed_lines: 1,
+            binary: false,
+        }]];
         let (path, bytes) =
             write_segment_file(dir.path(), "0930", &closed, &history).unwrap();
         assert_eq!(path.file_name().unwrap(), "0930_Model-sentence-one.md");
@@ -1254,6 +1278,7 @@ mod tests {
         )));
         assert!(text.contains("commands: cmd 1 · cmd 2 · cmd 3 · cmd 4 · cmd 5 · cmd 6 · cmd 7 · cmd 8 · … and 2 more"));
         assert!(text.contains("files: image.png binary · src/main.rs +4 −2"));
+        assert!(text.contains("direct edits: src/main.rs +1 −1"));
         assert!(text.contains("## Conversation\n\n### user\nplease run it\n\n### assistant\nrun reply\ncheckpoint\nModel sentence one. Next two.\n\n### assistant\nfinal answer\n\n## Executions\n\n$ echo hello\nhello\nfrom spool stub\n"));
         assert_eq!(text.matches("## Conversation").count(), 1);
         assert_eq!(text.matches("## Executions").count(), 1);
