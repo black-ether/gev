@@ -1,8 +1,8 @@
 Agent: Pi
 Start time: 2027-01-01T21:10:54+08:00
-End time:
+End time: 2027-01-01T21:22:33+08:00
 
-- Outcome:
+- Outcome: `edit_diff` profile setting and inline direct-edit diff rendering are implemented and verified on native Windows. Branch `feat/edit-native-cli` stays local at the implementation commit plus this closing commit; working tree clean.
 
 ## Requirements checklist
 
@@ -25,7 +25,43 @@ End time:
 
 ## Verification
 
+Native Windows MSVC named suites, each run once against commit `ae39466`:
+
+- `cargo test --manifest-path ai/Cargo.toml --lib`: 813 passed, 0 failed (includes the new `edit_diff_setting_resolves_default_override_and_validation`).
+- `cargo test --manifest-path cli/Cargo.toml --bin gev`: 332 passed, 3 ignored (existing harness ignores), 0 failed (includes the three new `embedded::live::tests::direct_edit_diff_*` tests).
+- `cargo test --manifest-path ai/Cargo.toml --test ai_client`: 13 passed, 0 failed.
+- `cargo test --manifest-path ai/Cargo.toml --test ai_native_wire`: 26 passed, 0 failed.
+- `cargo test --manifest-path tui/Cargo.toml --lib`: 716 passed, 0 failed.
+- `cargo check --manifest-path ai/Cargo.toml --all-targets`, `cargo check --manifest-path cli/Cargo.toml --all-targets` and `git diff --check` passed before commit.
+
+Example terminal output (plain non-TTY/`NO_COLOR` text; ANSI live renderer bolds the hunk header and colours `-` lines red and `+` lines green):
+
+Summary (default), sample direct edit:
+
+```text
+Direct edit
+  modified src/lib.rs · +2 −1
+  @@ -1,3 +1,4 @@
+```
+
+Full, same sample:
+
+```text
+Direct edit
+  modified src/lib.rs · +2 −1
+  @@ -1,3 +1,4 @@
+   fn main() {
+  -    old();
+  +    new();
+  +    more();
+   }
+```
+
+Redacted or oversized/no-scrub diffs show the row plus `diff omitted · <reason>` (secret content redacted / exceeds 1 MiB cap / cannot scrub secrets safely), never raw content. Full diffs cap at 120 rendered lines and add a truncation note. No new dependency or large-feature release-size baseline was required.
+
 ## Left over
+
+No task-owned scratch remains. Full-matrix CI and live-provider smoke were not run. cli integration suites were not rerun because this change touched no cli integration test targets; the ai integration targets whose fixtures construct `AiConfig` were covered. Final working tree is clean after the closing commit.
 
 ## Original prompt
 
