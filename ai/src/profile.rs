@@ -153,6 +153,8 @@ pub struct Profile {
     pub recording: Option<bool>,
     /// Permit the native schedule tool on supporting hosts. Omitted means on.
     pub schedule_tool: Option<bool>,
+    /// Permit native exact edits on supporting hosts. Omitted means on.
+    pub edit_tool: Option<bool>,
     /// Model sampling temperature (0.0..=2.0); omitted means the request
     /// carries no temperature field.
     pub temperature: Option<f64>,
@@ -705,6 +707,14 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
                 .ok_or_else(|| malformed("'schedule_tool' must be a boolean".into()))
         })
         .transpose()?;
+    let edit_tool = table
+        .get("edit_tool")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| malformed("'edit_tool' must be a boolean".into()))
+        })
+        .transpose()?;
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
     let temperature = match table.get("temperature") {
@@ -899,6 +909,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         shell_env_allow,
         recording,
         schedule_tool,
+        edit_tool,
         temperature,
         markdown,
         quiet,
@@ -1464,6 +1475,12 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL)
         ));
     }
+    if explicit || profile.edit_tool.is_some() {
+        text.push_str(&format!(
+            "edit_tool = {}\n",
+            profile.edit_tool.unwrap_or(true)
+        ));
+    }
     if profile.temperature.is_some() {
         text.push_str(&format!(
             "temperature = {}\n",
@@ -1728,6 +1745,8 @@ pub struct ProfileChanges {
     /// `Some(Some(b))` sets recording on/off; `Some(None)` clears to on.
     pub recording: Option<Option<bool>>,
     pub schedule_tool: Option<Option<bool>>,
+    /// Set or reset the native exact editing switch.
+    pub edit_tool: Option<Option<bool>>,
     /// `Some(Some(n))` sets sampling temperature (0..=2);
     /// `Some(None)` clears it (the request omits temperature).
     pub temperature: Option<Option<f64>>,
@@ -1999,6 +2018,9 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     }
     if let Some(schedule) = &changes.schedule_tool {
         set_scalar_span(&mut out, "schedule_tool", schedule.map(|on| on.to_string()));
+    }
+    if let Some(edit) = &changes.edit_tool {
+        set_scalar_span(&mut out, "edit_tool", edit.map(|on| on.to_string()));
     }
     if let Some(execute) = &changes.textual_tool_calls {
         set_scalar_span(
@@ -3345,6 +3367,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.schedule_tool = profile
         .schedule_tool
         .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL);
+    cfg.edit_tool = profile.edit_tool.unwrap_or(true);
     cfg.temperature = profile.temperature;
     cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
     cfg.quiet = profile.quiet.unwrap_or(DEFAULT_QUIET);

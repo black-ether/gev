@@ -1,3 +1,9 @@
+use std::{fmt, marker::PhantomData};
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
 use super::config::AiConfig;
 use crate::schedule::{
     ScheduleAction, ScheduleRequest, ScheduleTrigger, MAX_COMMAND_BYTES, MAX_DELAY_SECONDS,
@@ -35,6 +41,8 @@ impl ChatMessage {
 /// The single native SHELL tool name.
 pub const SHELL_TOOL_NAME: &str = "shell";
 pub const SCHEDULE_TOOL_NAME: &str = "schedule";
+pub const EDIT_TOOL_NAME: &str = "edit";
+pub(crate) const MAX_EDIT_PAIRS: usize = 32;
 
 /// Native response allocation bounds. They are checked before a
 /// partial assembly can be admitted or turned into a completed
@@ -69,6 +77,43 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
                 },
                 "required": ["command"],
                 "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// The exact replacement tool on an opted-in embedded CLI turn.
+fn edit_tool_declaration() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": EDIT_TOOL_NAME,
+            "description": "Replace exact text in one existing file. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, use the complete closest block when shown, or reread the relevant lines. Earlier shell calls and schedule submissions settle before an edit. Later shell calls see committed changes.",
+            "parameters": {
+                "type": "object",
+                "required": ["path", "edits"],
+                "additionalProperties": false,
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "One existing file. Use an absolute path or a path relative to the pinned invocation directory."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_EDIT_PAIRS,
+                        "description": "Exact replacements to apply together against the same original file. Replacements must not overlap.",
+                        "items": {
+                            "type": "object",
+                            "required": ["old", "new"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "old": {"type": "string", "description": "The exact nonempty text to replace."},
+                                "new": {"type": "string", "description": "Replacement text. Use an empty string to delete old."}
+                            }
+                        }
+                    }
+                }
             }
         }
     })
@@ -223,10 +268,94 @@ pub struct NativeCall {
     pub decoded_arguments: Result<NativeArguments, CallArgumentError>,
 }
 
+/// Exact replacements against a single existing file snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactEdit {
+    pub(crate) path: String,
+    #[serde(deserialize_with = "decode_pairs")]
+    pub(crate) edits: Vec<Replacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replacement {
+    pub(crate) old: String,
+    pub(crate) new: String,
+}
+
+impl ExactEdit {
+    pub(crate) fn decode(arguments: &str) -> Result<Self, String> {
+        let edit = serde_json::from_str::<Object<Self>>(arguments)
+            .map(|object| object.0)
+            .map_err(|error| {
+                let reason = error.to_string();
+                let hint = if reason.starts_with("unknown field `old`, expected")
+                    || reason.starts_with("unknown field `new`, expected")
+                {
+                    " Wrap the pair in an \"edits\" array."
+                } else if reason.starts_with("unknown field `oldText`")
+                    || reason.starts_with("unknown field `old_string`")
+                    || reason.starts_with("unknown field `newText`")
+                    || reason.starts_with("unknown field `new_string`")
+                {
+                    " Use \"old\" and \"new\" in each pair."
+                } else if reason.starts_with("invalid type: map, expected a sequence") {
+                    " \"edits\" must be an array of {old, new} pairs."
+                } else {
+                    ""
+                };
+                crate::edit::bounded_refusal(&format!("Invalid edit arguments.{hint} {reason}"))
+            })?;
+        edit.validate_pair_count()?;
+        Ok(edit)
+    }
+
+    pub(crate) fn validate_pair_count(&self) -> Result<(), String> {
+        if (1..=MAX_EDIT_PAIRS).contains(&self.edits.len()) {
+            return Ok(());
+        }
+        Err(crate::edit::bounded_refusal(&format!(
+            "\"edits\" must contain 1–{MAX_EDIT_PAIRS} pairs (received {}).",
+            self.edits.len()
+        )))
+    }
+}
+
+// Derived structs accept positional sequences. Require maps while retaining
+// serde's duplicate/unknown field checks and streaming JSON decoding.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn decode_pairs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Replacement>, D::Error> {
+    Vec::<Object<Replacement>>::deserialize(deserializer)
+        .map(|pairs| pairs.into_iter().map(|pair| pair.0).collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeArguments {
     Shell(ShellToolArguments),
     Schedule(ScheduleRequest),
+    Edit(ExactEdit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -267,6 +396,9 @@ pub(crate) fn decode_native_call_arguments(
     match name {
         SHELL_TOOL_NAME => decode_shell_arguments(arguments_json)
             .map(NativeArguments::Shell)
+            .map_err(CallArgumentError::InvalidArguments),
+        EDIT_TOOL_NAME => ExactEdit::decode(arguments_json)
+            .map(NativeArguments::Edit)
             .map_err(CallArgumentError::InvalidArguments),
         SCHEDULE_TOOL_NAME => {
             #[derive(serde::Deserialize)]
@@ -523,6 +655,7 @@ pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_jso
 pub(crate) struct NativeTools<'a> {
     pub shell: Option<(&'a str, &'a str)>,
     pub schedule: bool,
+    pub edit: bool,
 }
 
 fn request_body_from_messages(
@@ -547,6 +680,9 @@ fn request_body_from_messages(
         let dialect = advertised.shell.map(|(dialect, _)| dialect)
             .filter(|dialect| *dialect != "unavailable");
         tools.push(schedule_tool_declaration_for(dialect));
+    }
+    if advertised.edit {
+        tools.push(edit_tool_declaration());
     }
     if !tools.is_empty() {
         body["tools"] = tools.into();
@@ -574,7 +710,7 @@ pub fn build_native_request_body(
         messages,
         NativeTools {
             shell,
-            schedule: false,
+            ..NativeTools::default()
         },
     )
 }

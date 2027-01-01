@@ -688,6 +688,10 @@ impl Driver {
         self.session.attach_executor(executor)
     }
 
+    pub(crate) fn enable_embedded_cli_edits(&mut self) {
+        self.session.enable_embedded_cli_edits();
+    }
+
     pub(crate) fn attach_schedule_submitter(
         &mut self,
         submit: gev_ai::schedule::ScheduleSubmitter,

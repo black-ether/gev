@@ -596,6 +596,8 @@ pub struct AiConfig {
     pub recording: bool,
     /// Allow scheduling on hosts that install a schedule submitter.
     pub schedule_tool: bool,
+    /// Effective profile switch. Native edits also require explicit host permission.
+    pub edit_tool: bool,
     /// Profile markdown rendering default (`markdown = "on"|"off"`, default on).
     pub markdown: bool,
     /// Profile quiet output default (`quiet = "on"|"off"`, default off).
@@ -706,6 +708,7 @@ impl Default for AiConfig {
             shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
             recording: DEFAULT_RECORDING,
             schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
+            edit_tool: true,
             markdown: DEFAULT_MARKDOWN,
             quiet: DEFAULT_QUIET,
             config_path: None,
@@ -1672,6 +1675,7 @@ pub fn config_for(
         shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
         recording: DEFAULT_RECORDING,
         schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
+        edit_tool: true,
         markdown: DEFAULT_MARKDOWN,
         quiet: DEFAULT_QUIET,
         config_path: None,

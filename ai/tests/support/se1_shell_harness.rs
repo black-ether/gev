@@ -337,6 +337,13 @@ fn native_call(index: usize, id: &str, arguments: &str) -> serde_json::Value {
     })
 }
 
+fn edit_call(index: usize, id: &str, path: &str, old: &str, new: &str) -> serde_json::Value {
+    let arguments = serde_json::json!({"path": path, "edits": [{"old": old, "new": new}]});
+    let mut call = native_call(index, id, &arguments.to_string());
+    call["function"]["name"] = "edit".into();
+    call
+}
+
 fn tool_reply(calls: &[serde_json::Value], commentary: &str, usage: (u64, u64)) -> String {
     sse_response(&[
         serde_json::json!({"choices": [{

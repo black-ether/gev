@@ -7,9 +7,10 @@ use gev_ai::client as ai;
 use gev_ai::client::{
     build_native_request_body, build_request_body, decode_shell_arguments,
     native_request_body_bytes, request_body_bytes, shell_tool_declaration, spawn_native_request,
-    AiConfig, AiEvent, ChatMessage, CompletedResponse, Message, NativeCall, ReasoningReplay,
-    ToolResult, MAX_NATIVE_ARGUMENTS_BYTES, MAX_NATIVE_CALLS, MAX_NATIVE_ERROR_BODY_BYTES,
-    MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_SSE_LINE_BYTES, MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
+    AiConfig, AiEvent, CallArgumentError, ChatMessage, CompletedResponse, Message, NativeArguments,
+    NativeCall, ReasoningReplay, ToolResult, MAX_NATIVE_ARGUMENTS_BYTES, MAX_NATIVE_CALLS,
+    MAX_NATIVE_ERROR_BODY_BYTES, MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_SSE_LINE_BYTES,
+    MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
 };
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
@@ -66,6 +67,7 @@ fn cfg(base_url: &str) -> AiConfig {
         shell_timeout_seconds: 300,
         recording: true,
         schedule_tool: gev_ai::schedule::DEFAULT_SCHEDULE_TOOL,
+        edit_tool: true,
         markdown: true,
         quiet: false,
         config_path: None,
@@ -814,6 +816,108 @@ fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
         false
     );
     drop(requests);
+    stub.finish();
+}
+
+#[test]
+fn native_edit_fragments_are_typed_and_malformed_slots_keep_their_ids_and_errors() {
+    let arguments = r#"{"path":"fixture.txt","edits":[{"old":"original","new":"changed λ"}]}"#;
+    let fragment = arguments.find("changed").unwrap();
+    let mut frames = vec![
+        choice_event(
+            call_delta(
+                0,
+                Some("edit-provider-id"),
+                Some("function"),
+                Some("edit"),
+                Some(&arguments[..fragment]),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(0, None, None, None, Some(&arguments[fragment..])),
+            None,
+        ),
+    ];
+    let too_many = json!({"path":"a","edits":vec![json!({"old":"a", "new":"b"}); 33]}).to_string();
+    let invalid = [
+        (r#"["a",[]]"#, "expected an object"),
+        (r#"{"path":42,"edits":[]}"#, "expected a string"),
+        (r#"{"path":"a","old":"a","new":"b"}"#, "Wrap the pair"),
+        (
+            r#"{"path":"a","edits":{"old":"a","new":"b"}}"#,
+            "must be an array",
+        ),
+        (r#"{"path":"a","edits":[["a","b"]]}"#, "expected an object"),
+        (
+            r#"{"path":"a","edits":[{"oldText":"a","new":"b"}]}"#,
+            "Use \"old\" and \"new\"",
+        ),
+        (
+            r#"{"path":"a","edits":[{"old_string":"a","new":"b"}]}"#,
+            "Use \"old\" and \"new\"",
+        ),
+        (
+            r#"{"path":"a","edits":[{"old":"a","new":null}]}"#,
+            "expected a string",
+        ),
+        (
+            r#"{"path":"a","edits":[{"old":"a","old":"b","new":"c"}]}"#,
+            "duplicate field `old`",
+        ),
+        (
+            r#"{"path":"a","edits":[],"edits":[]}"#,
+            "duplicate field `edits`",
+        ),
+        (
+            r#"{"path":"a","edits":[{"old":"a","new":"b","extra":true}]}"#,
+            "unknown field `extra`",
+        ),
+        (
+            r#"{"path":"a","edits":[{"old":"a"}]}"#,
+            "missing field `new`",
+        ),
+        (r#"{"path":"a","edits":[]}"#, "1–32 pairs"),
+        (too_many.as_str(), "1–32 pairs"),
+    ];
+    for (index, (bad, _)) in invalid.iter().enumerate() {
+        let id = format!("invalid-edit-{index}");
+        frames.push(choice_event(
+            call_delta(
+                index as u64 + 1,
+                Some(&id),
+                Some("function"),
+                Some("edit"),
+                Some(bad),
+            ),
+            None,
+        ));
+    }
+    frames.push(choice_event(json!({}), Some("tool_calls")));
+    let response = sse_response(&frames, true);
+    let utf8_cut = find(&response, "λ".as_bytes()).unwrap() + 1;
+    let stub = start_stub(StubScript::close_parts(
+        split_at(response, vec![utf8_cut]),
+        Duration::from_millis(10),
+    ));
+    let events = run_native(&stub);
+    let calls = &completed(&events).calls;
+    assert_eq!(calls.len(), invalid.len() + 1);
+    assert_eq!(calls[0].provider_call_id, "edit-provider-id");
+    assert_eq!(calls[0].arguments_json, arguments);
+    assert!(matches!(
+        &calls[0].decoded_arguments,
+        Ok(NativeArguments::Edit(_))
+    ));
+    for (index, (call, (bad, expected))) in calls[1..].iter().zip(invalid).enumerate() {
+        assert_eq!(call.provider_call_id, format!("invalid-edit-{index}"));
+        assert_eq!(call.arguments_json, bad);
+        assert!(
+            matches!(&call.decoded_arguments, Err(CallArgumentError::InvalidArguments(reason)) if reason.contains(expected)),
+            "{:?}",
+            call.decoded_arguments
+        );
+    }
     stub.finish();
 }
 

@@ -751,6 +751,7 @@ pub struct Session {
     /// rejection redispatches that round.
     inflight_consumes: Vec<ailog::ToolConsumption>,
     advertised_tools: native::AdvertisedTools,
+    embedded_cli_edits: bool,
     schedule_submitter: Option<ScheduleSubmitter>,
     schedule_in_flight: Option<native::ScheduleInFlight>,
     pending_batch: Option<PendingBatch>,
@@ -952,6 +953,7 @@ impl Session {
             textual_tool_executions: 0,
             inflight_consumes: Vec::new(),
             advertised_tools: native::AdvertisedTools::default(),
+            embedded_cli_edits: false,
             schedule_submitter: None,
             schedule_in_flight: None,
             pending_batch: None,
@@ -1275,6 +1277,14 @@ impl Session {
     /// Remove registered provider keys from text that a host will persist.
     pub fn redact_provider_credentials(&self, text: &str) -> String {
         crate::ailog::redact_with(&self.secrets.snapshot(), text).0
+    }
+
+    /// Grant native edit permission to an ordinary embedded CLI session.
+    /// The profile still controls advertisement. This also requires native
+    /// calls for shell execution, even when the profile accepts legacy prose.
+    /// Permission is runtime-only and must be granted again after resume.
+    pub fn enable_embedded_cli_edits(&mut self) {
+        self.embedded_cli_edits = true;
     }
 
     pub fn attach_schedule_submitter(
@@ -2137,6 +2147,12 @@ impl Session {
         native::AdvertisedTools {
             shell: self.shell_available(cfg),
             schedule: cfg.schedule_tool && self.schedule_submitter.is_some(),
+            edit: self.embedded_cli_edits
+                && cfg.edit_tool
+                && !matches!(
+                    self.system_prompt,
+                    Some((_, crate::context::HostPromptKind::CliCommand))
+                ),
         }
     }
 

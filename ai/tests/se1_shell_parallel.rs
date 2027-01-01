@@ -3,6 +3,117 @@
 
 include!("support/se1_shell_harness.rs");
 
+#[test]
+fn edit_barriers_keep_shell_parallel_and_defer_post_barrier_cwd_preparation() {
+    use gev_ai::client::{Message, ToolStatus};
+
+    let tmp = TempDir::new("edit-parallel");
+    let root = tmp.0.path().to_path_buf();
+    let path = root.join("fixture.txt");
+    std::fs::write(&path, "initial").unwrap();
+    let mut malformed = native_call(4, "malformed-edit", r#"{"path":"fixture.txt","edits":[]}"#);
+    malformed["function"]["name"] = "edit".into();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                native_call(0, "before-reader", r#"{"command":"read before"}"#),
+                native_call(1, "before-writer", r#"{"command":"write before"}"#),
+                edit_call(2, "first-edit", "fixture.txt", "shell", "first"),
+                edit_call(3, "second-edit", "fixture.txt", "first", "second"),
+                malformed,
+                native_call(5, "after", r#"{"command":"read after","cwd":"created"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let release = Arc::new(AtomicBool::new(false));
+    let worker_release = release.clone();
+    let workspace = root.clone();
+    let executor = ProbeExecutor::new(move |req, control| {
+        let file = workspace.join("fixture.txt");
+        if req.command == "read after" {
+            assert_eq!(
+                req.cwd.canonicalize().unwrap(),
+                workspace.join("created").canonicalize().unwrap()
+            );
+            let text = std::fs::read_to_string(file).unwrap();
+            return text_result(req.execution_id, ExecOutcome::Exited(0), &text);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !worker_release.load(Ordering::Acquire) && !control.is_cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "pre-edit shells were not admitted together"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if req.command == "write before" {
+            std::fs::create_dir(workspace.join("created")).unwrap();
+            std::fs::write(file, "shell").unwrap();
+        }
+        text_result(req.execution_id, ExecOutcome::Exited(0), "before settled")
+    });
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(executor.clone()),
+    );
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let mut outcomes = drive_until(&mut session, |_| executor.max_active() == 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "initial");
+    assert_eq!(executor.calls(), 2);
+    assert!(!root.join("created").exists());
+    release.store(true, Ordering::Release);
+    outcomes.extend(wait_turn_end(&mut session));
+    assert_eq!(executor.calls(), 3);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    let results = session
+        .history()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.provider_call_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "before-reader",
+            "before-writer",
+            "first-edit",
+            "second-edit",
+            "malformed-edit",
+            "after"
+        ]
+    );
+    assert_eq!(results[2].status, ToolStatus::Succeeded);
+    assert_eq!(results[3].status, ToolStatus::Succeeded);
+    assert!(results[4].bounded_text.contains("1–32 pairs"));
+    assert_eq!(results[4].status, ToolStatus::Refused);
+    assert!(results[5].bounded_text.contains("second"));
+    let malformed_settled = outcomes.iter().position(|event| matches!(event,
+        Outcome::NativeToolSettled { invocation_id, .. } if *invocation_id == results[4].invocation_id
+    )).unwrap();
+    let later_start = outcomes
+        .iter()
+        .position(|event| {
+            matches!(event,
+                Outcome::ExecutionStarted { command, .. } if command == "read after"
+            )
+        })
+        .unwrap();
+    assert!(malformed_settled < later_start);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+}
+
 // ---- NT6 Part 1: parallel execution core ----
 
 #[test]

@@ -150,6 +150,7 @@ pub(crate) fn run_plain_loop(
             setting,
         ),
     };
+    driver.enable_embedded_cli_edits();
     let mut plain_display = PlainDisplay::new(
         &cfg.provider_name,
         &cfg.model,

@@ -266,6 +266,169 @@ fn shell_proposal() -> String {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn edit_proposal(old: &str, new: &str) -> String {
+    let arguments = serde_json::json!({
+        "path": "edit-fixture.txt",
+        "edits": [{"old": old, "new": new}],
+    });
+    let mut call = shell_call(0, "provider-edit-fixture", &arguments.to_string());
+    call["function"]["name"] = "edit".into();
+    native_shell_reply(&[call])
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
+    for (flags, shell) in [
+        (&[][..], true),
+        (&["--no-shell"][..], false),
+        (&["--profile", "shell-off"][..], false),
+    ] {
+        let stub = shell_stub(vec![edit_proposal("before\n", "after\n"), sse_reply(REPLY)]);
+        let home = shell_home(&stub);
+        std::fs::write(
+            home.ai().parent().unwrap().join("profiles/shell-off.toml"),
+            "provider = \"C2 Fixture\"\n[capabilities]\nshell = false\n",
+        )
+        .unwrap();
+        let file = home.root.join("work/edit-fixture.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"before\r\n").unwrap();
+        let mut args = flags.to_vec();
+        args.push("question");
+        let output = shell_command(&home, &args, &[])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        assert_eq!(std::fs::read(file).unwrap(), b"after\r\n");
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 2);
+        let initial: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let tools = initial["tools"].as_array().unwrap();
+        assert_eq!(initial["tools"], follow["tools"]);
+        assert_eq!(
+            tools.iter().any(|tool| tool["function"]["name"] == "shell"),
+            shell
+        );
+        let edit = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "edit")
+            .unwrap();
+        let parameters = &edit["function"]["parameters"];
+        assert_eq!(parameters["required"], serde_json::json!(["path", "edits"]));
+        assert_eq!(parameters["additionalProperties"], false);
+        assert_eq!(parameters["properties"]["edits"]["minItems"], 1);
+        assert_eq!(parameters["properties"]["edits"]["maxItems"], 32);
+        assert_eq!(
+            parameters["properties"]["edits"]["items"]["required"],
+            serde_json::json!(["old", "new"])
+        );
+        assert_eq!(
+            parameters["properties"]["edits"]["items"]["additionalProperties"],
+            false
+        );
+        let messages = follow["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|m| m.get("tool_calls").is_some())
+            .unwrap();
+        assert_eq!(assistant["tool_calls"][0]["id"], "provider-edit-fixture");
+        let result = messages.iter().find(|m| m["role"] == "tool").unwrap();
+        assert_eq!(result["tool_call_id"], "provider-edit-fixture");
+        assert!(result["content"]
+            .as_str()
+            .unwrap()
+            .contains("Applied 1 exact"));
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_edit_profile_can_be_set_and_reset_independently_of_shell() {
+    let stub = shell_stub(vec![
+        edit_proposal("before", "after"),
+        sse_reply(REPLY),
+        sse_reply(REPLY),
+    ]);
+    let home = shell_home(&stub);
+    let file = home.root.join("work/edit-fixture.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"before").unwrap();
+    let set = home.run_with_env(&["config", "set", "shell", "edit_tool", "off"], &[]);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let setting = || {
+        let list = home.run_with_env(&["config", "list", "shell", "--json"], &[]);
+        assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+        rows.into_iter()
+            .find(|row| row["key"] == "edit_tool")
+            .unwrap()
+    };
+    assert_eq!(setting()["value"], "off");
+    assert_eq!(setting()["source"], "profile");
+    let selected = home.run(&["profile", "use", "shell"]);
+    assert_eq!(selected.status.code(), Some(0), "{}", stderr(&selected));
+    for (name, flags) in [
+        ("from-shell", &["--from", "shell"][..]),
+        ("from-effective", &["--from-effective"][..]),
+    ] {
+        let mut args = vec!["profile", "create", name];
+        args.extend_from_slice(flags);
+        let captured = home.run(&args);
+        assert_eq!(captured.status.code(), Some(0), "{}", stderr(&captured));
+        let profile =
+            gev_ai::profile::load_profile(&home.ai().parent().unwrap().join("profiles"), name)
+                .unwrap();
+        assert_eq!(profile.edit_tool, Some(false));
+    }
+    let output = shell_command(&home, &["--profile", "shell", "question"], &[])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::read(file).unwrap(), b"before");
+    let reset = home.run_with_env(&["config", "unset", "shell", "edit_tool"], &[]);
+    assert_eq!(reset.status.code(), Some(0), "{}", stderr(&reset));
+    assert_eq!(setting()["value"], "on");
+    assert_eq!(setting()["source"], "default");
+    let output = shell_command(&home, &["--profile", "shell", "question"], &[])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests: Vec<serde_json::Value> = stub
+        .bodies()
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["tools"][0]["function"]["name"], "shell");
+    assert!(requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["function"]["name"] != "edit"));
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|m| m["tool_call_id"] == "provider-edit-fixture"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("edit was not advertised")));
+    assert!(requests[2]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "edit"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
     use std::process::Stdio;
@@ -396,25 +559,44 @@ fn production_command_mode_with_a_shell_profile_remains_generation_only() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
-fn production_shell_off_routes_stay_tool_free() {
+fn production_shell_off_refuses_unsolicited_shell_with_edit_still_available() {
     for proposal in [false, true] {
-        let replies = if proposal { vec![shell_proposal()] } else { vec![sse_reply(REPLY)] };
+        let mut replies = vec![sse_reply(REPLY)];
+        if proposal {
+            replies.insert(0, shell_proposal());
+        }
         let stub = shell_stub(replies);
         let home = shell_home(&stub);
         let output = shell_command(&home, &["--no-shell", "--no-log", "--provider", "C2 Fixture", "question"], &[])
             .stdin(std::process::Stdio::null()).output().unwrap();
-        assert_eq!(output.status.code(), Some(i32::from(proposal)), "{}", stderr(&output));
-        assert_eq!(stdout(&output), if proposal { String::new() } else { format!("{REPLY}\n") });
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
         let err = stderr(&output);
         assert!(!err.contains("SHELL is enabled but execution is unavailable"), "{err}");
-        assert_eq!(err.contains("unsolicited tool call"), proposal, "{err}");
         assert!(err.len() <= 4096);
         assert!(!home.root.join("work/execution-marker").exists());
         assert!(!home.home.join(".gev/sessions").exists());
         let requests = stub.bodies();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), if proposal { 2 } else { 1 });
         let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
-        assert!(request.get("tools").is_none());
+        assert_eq!(request["tools"][0]["function"]["name"], "edit");
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["function"]["name"] != "shell"));
+        if proposal {
+            let follow: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+            assert!(follow["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool_call_id"] == "call_fixture"
+                    && m["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("shell was not advertised")));
+        }
         assert_eq!(stub.dropped(), 0);
     }
 }
@@ -746,7 +928,7 @@ fn production_empty_and_reasoning_only_responses_fail_without_execution() {
             .to_string(),
     ]);
     let whitespace = sse_raw_response(&[
-        serde_json::json!({"choices": [{"delta": {"content": "   \n\t "}}]}).to_string(),
+        serde_json::json!({"choices": [{"delta": {"content": "   \n\t "}, "finish_reason": "stop"}]}).to_string(),
     ]);
     let reasoning_proposal = format!(
         "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
@@ -763,15 +945,15 @@ fn production_empty_and_reasoning_only_responses_fail_without_execution() {
     );
     let home = agent_home("empty-responses", &stub);
 
-    for (tag, args) in [
-        ("empty", vec!["--no-shell", "question"]),
-        ("whitespace", vec!["--no-shell", "question"]),
+    for (tag, diagnostic) in [
+        ("empty", "no streamed answer or finish_reason"),
+        ("whitespace", "empty answer"),
     ] {
-        let output = home.run(&args);
+        let output = home.run(&["--no-shell", "question"]);
         assert_eq!(output.status.code(), Some(1), "{tag}: {}", stderr(&output));
         assert_eq!(stdout(&output), "", "{tag}: no successful answer");
         let err = stderr(&output);
-        assert!(err.contains("empty answer"), "{tag}: {err}");
+        assert!(err.contains(diagnostic), "{tag}: {err}");
         assert!(!err.contains("provider request or turn reported a problem"), "{tag}: {err}");
     }
 
@@ -2106,6 +2288,7 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     use std::process::Stdio;
     let stub = shell_stub(vec![
         sse_reply("seed answer"),
+        edit_proposal("before resume", "after resume"),
         sse_reply("follow-up answer"),
     ]);
     let home = stored_home("session-resume-e2e", &stub);
@@ -2114,6 +2297,8 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     let output = home.run_with_env(&["--log", "Seed question"], &env);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "seed answer\n");
+    let file = home.root.join("work/edit-fixture.txt");
+    std::fs::write(&file, "before resume").unwrap();
     let dirs = session_dirs(&logs);
     assert_eq!(dirs.len(), 1);
     let dir = dirs[0].clone();
@@ -2139,7 +2324,7 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     std::fs::write(home.ai(), ai.replace("stub/alpha-1", "stub/alpha-2")).unwrap();
 
     let mut child = home
-        .command(&["session", "resume", directory_prefix], &env)
+        .command(&["session", "resume", directory_prefix, "--no-shell"], &env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2163,10 +2348,23 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     assert!(err.contains("> "), "loop prompt shown on stderr: {err}");
 
     let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 2, "seed + follow-up");
+    assert_eq!(bodies.len(), 3, "seed, local continuation and edit result");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "after resume");
     assert!(bodies[0].contains("stub/alpha-1"));
     let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
-    assert!(bodies[1].contains("stub/alpha-2"), "follow-up resolves current model");
+    assert_eq!(follow["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(follow["tools"][0]["function"]["name"], "edit");
+    let edit_result: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert!(edit_result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["tool_call_id"] == "provider-edit-fixture"
+            && m["content"].as_str().unwrap().contains("Applied 1 exact")));
+    assert!(
+        bodies[1].contains("stub/alpha-2"),
+        "follow-up resolves current model"
+    );
     let messages = follow["messages"].as_array().unwrap();
     assert!(messages.iter().any(|m| m["role"] == "user" && m["content"] == "Seed question"));
     assert!(messages.iter().any(|m| m["role"] == "assistant" && m["content"] == "seed answer"));

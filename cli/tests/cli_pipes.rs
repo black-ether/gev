@@ -1030,11 +1030,18 @@ fn logged_events(root: &Path) -> Vec<Vec<serde_json::Value>> {
 }
 
 /// Compare the shared ask behavior across runtimes. The embedded host owns
-/// schedule submission, and each runtime pins its own shell cwd.
+/// editing and schedule submission, and each runtime pins its own shell cwd.
 fn normalize_shared_request(body: &str) -> String {
     let mut request: serde_json::Value = serde_json::from_str(body).unwrap();
-    if let Some(tools) = request["tools"].as_array_mut() {
-        tools.retain(|tool| tool["function"]["name"] != "schedule");
+    if let Some(tools) = request
+        .get_mut("tools")
+        .and_then(|tools| tools.as_array_mut())
+    {
+        tools
+            .retain(|tool| !matches!(tool["function"]["name"].as_str(), Some("schedule" | "edit")));
+        if tools.is_empty() {
+            request.as_object_mut().unwrap().remove("tools");
+        }
     }
     let body = request.to_string();
     let marker = "cwd defaults to the pinned invocation directory: ";
@@ -1087,6 +1094,12 @@ fn daemon_shell_resolution_failure_matches_embedded_without_a_guessed_dialect() 
     assert_eq!(bodies.len(), 2);
     assert_eq!(normalize_shared_request(&bodies[0]), normalize_shared_request(&bodies[1]));
     let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let daemon_body: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert!(daemon_body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["function"]["name"] != "edit"));
     assert_eq!(body["tools"][0]["function"]["name"], "shell");
     let description = body["tools"][0]["function"]["description"].as_str().unwrap();
     assert!(
@@ -5639,10 +5652,12 @@ fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
         let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(initial["tools"], follow["tools"]);
         let advertised = initial["tools"].as_array().unwrap();
-        assert_eq!(advertised.len(), if plain { 1 } else { 2 });
-        assert_eq!(advertised.last().unwrap()["function"]["name"], "schedule");
+        assert_eq!(advertised.len(), if plain { 2 } else { 3 });
+        assert_eq!(advertised.last().unwrap()["function"]["name"], "edit");
+        let schedule = &advertised[usize::from(!plain)]["function"];
+        assert_eq!(schedule["name"], "schedule");
         if plain {
-            let properties = &advertised[0]["function"]["parameters"]["properties"];
+            let properties = &schedule["parameters"]["properties"];
             assert!(properties.get("command").is_none());
             assert!(properties.get("prompt").is_none());
         }
@@ -6429,12 +6444,13 @@ fn daemon_refuses_a_model_shell_job_after_its_profile_disables_shell() {
 }
 
 #[test]
-fn schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold() {
+fn schedule_profile_controls_remain_independent_of_ordinary_editing() {
     let stub = start_response_stub(
         vec![
             sse_reply(REPLY),
             sse_reply(REPLY),
             schedule_call_response(60),
+            sse_reply(REPLY),
         ],
         |_, stream, response| {
             stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
@@ -6474,12 +6490,7 @@ fn schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold() {
     let unsolicited = daemon_cmd(&home, &["--no-log", "--no-shell", "ordinary question"]);
     assert_eq!(
         unsolicited.status.code(),
-        Some(1),
-        "{}",
-        stderr(&unsolicited)
-    );
-    assert!(
-        stderr(&unsolicited).contains("unsolicited"),
+        Some(0),
         "{}",
         stderr(&unsolicited)
     );
@@ -6490,11 +6501,22 @@ fn schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold() {
         .iter()
         .map(|body| serde_json::from_str(body).unwrap())
         .collect();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 2);
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "shell");
+    assert_eq!(requests[0]["tools"][1]["function"]["name"], "edit");
     assert_eq!(requests[1]["tools"][1]["function"]["name"], "schedule");
-    assert!(requests[2].get("tools").is_none());
+    assert_eq!(requests[2]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(requests[2]["tools"][0]["function"]["name"], "edit");
+    assert!(requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("schedule was not advertised")));
     assert_eq!(stub.dropped(), 0);
 }
 

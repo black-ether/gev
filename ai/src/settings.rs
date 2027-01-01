@@ -189,12 +189,20 @@ static REGISTRY: &[SettingDef] = &[
         description: "Allow the model to schedule a sound in one-shot gev asks",
     },
     SettingDef {
+        key: "edit_tool",
+        label: "Exact file editing",
+        group: Group::Shell,
+        kind: Kind::Bool,
+        scope: Scope::Profile,
+        description: "Allow the model to edit existing files in embedded CLI asks",
+    },
+    SettingDef {
         key: "textual_tool_calls",
         label: "Textual tool calls",
         group: Group::Shell,
         kind: Kind::Pick(TEXTUAL_TOOL_CALL_CHOICES),
         scope: Scope::Profile,
-        description: "Execute shell calls printed as exact JSON text",
+        description: "Legacy shell execution from exact JSON text where the host permits it",
     },
     SettingDef {
         key: "max_parallel_shell_calls",
@@ -682,6 +690,7 @@ impl SettingDef {
             }
             "system_prompt_extra" => SettingValue::Text(String::new()),
             "schedule_tool" => SettingValue::Bool(crate::schedule::DEFAULT_SCHEDULE_TOOL),
+            "edit_tool" => SettingValue::Bool(true),
             "daemon_provider_keys" => SettingValue::Bool(crate::client::DEFAULT_DAEMON_PROVIDER_KEYS),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
             "max_parallel_shell_calls" => {
@@ -986,6 +995,7 @@ impl SettingDef {
             "reasoning_keep" => format!("\"{}\"", if DEFAULT_REASONING_KEEP { "on" } else { "off" }),
             "turn_summary" => format!("\"{}\"", if DEFAULT_TURN_SUMMARY { "on" } else { "off" }),
             "schedule_tool" => crate::schedule::DEFAULT_SCHEDULE_TOOL.to_string(),
+            "edit_tool" => true.to_string(),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
@@ -1359,6 +1369,19 @@ impl SettingsStore {
                     .schedule_tool
                     .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL);
                 let source = if profile.schedule_tool.is_some() {
+                    Source::Profile
+                } else {
+                    Source::Default
+                };
+                (
+                    SettingValue::Bool(on),
+                    source,
+                    if on { "on" } else { "off" }.into(),
+                )
+            }
+            "edit_tool" => {
+                let on = profile.edit_tool.unwrap_or(true);
+                let source = if profile.edit_tool.is_some() {
                     Source::Profile
                 } else {
                     Source::Default
@@ -2210,6 +2233,7 @@ fn profile_changes_for_set(
         "system_prompt_extra" => changes.system_prompt_extra = Some(Some(text()?)),
         "capabilities.shell" => changes.shell = Some(Some(boolean()?)),
         "schedule_tool" => changes.schedule_tool = Some(Some(boolean()?)),
+        "edit_tool" => changes.edit_tool = Some(Some(boolean()?)),
         "textual_tool_calls" => {
             let raw = text()?;
             let execute = match raw.as_str() {
@@ -2313,6 +2337,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "system_prompt_extra" => changes.system_prompt_extra = Some(None),
         "capabilities.shell" => changes.shell = Some(None),
         "schedule_tool" => changes.schedule_tool = Some(None),
+        "edit_tool" => changes.edit_tool = Some(None),
         "textual_tool_calls" => changes.textual_tool_calls = Some(None),
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
@@ -2418,6 +2443,7 @@ mod tests {
             "shell_env_allow",
             "capabilities.shell",
             "schedule_tool",
+            "edit_tool",
         ];
         let profile_defs: Vec<&str> = registry()
             .iter()

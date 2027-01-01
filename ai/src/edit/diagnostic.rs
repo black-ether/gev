@@ -19,7 +19,7 @@ const ANCHOR_BYTES: usize = 512;
 const EXCERPT_BYTES: usize = 240;
 const BLOCK_LINES: usize = 40;
 
-pub(super) fn refusal(reason: &str) -> String {
+pub(crate) fn refusal(reason: &str) -> String {
     let allowance = LIMIT - NO_WRITE.len();
     let mut message = String::new();
     if reason.len() > allowance {
@@ -764,6 +764,6 @@ fn escaped(text: &str, limit: usize) -> String {
     output
 }
 
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     escaped(&path.to_string_lossy(), 320)
 }

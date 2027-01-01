@@ -5,7 +5,8 @@ use super::file_tracking::Snapshot;
 use super::*;
 use crate::client::{
     build_request_with_tools, CallArgumentError, CompletedResponse, NativeArguments, NativeCall,
-    NativeTools, ShellToolArguments, ToolResult, ToolResultError, SCHEDULE_TOOL_NAME,
+    NativeTools, ShellToolArguments, ToolResult, ToolResultError, EDIT_TOOL_NAME,
+    SCHEDULE_TOOL_NAME, SHELL_TOOL_NAME,
 };
 use crate::schedule::{ScheduleError, ScheduleRequest, ScheduleResult};
 
@@ -13,11 +14,12 @@ use crate::schedule::{ScheduleError, ScheduleRequest, ScheduleResult};
 pub(super) struct AdvertisedTools {
     pub(super) shell: bool,
     pub(super) schedule: bool,
+    pub(super) edit: bool,
 }
 
 impl AdvertisedTools {
     pub(super) fn any(self) -> bool {
-        self.shell || self.schedule
+        self.shell || self.schedule || self.edit
     }
 }
 
@@ -191,7 +193,9 @@ pub(super) struct PendingBatch {
     results: Vec<Option<ToolResult>>,
     queue: VecDeque<usize>,
     schedule_queue: VecDeque<(usize, ScheduleRequest)>,
-    prepared: bool,
+    /// First slot still to prepare or the edit at the end of the prepared segment.
+    next_slot: usize,
+    edit_committed: bool,
     file_tracking: BatchFileTracking,
 }
 
@@ -234,6 +238,15 @@ fn tool_result_positions(messages: &[Message]) -> Vec<(InvocationId, usize)> {
         }
     }
     positions
+}
+
+fn edit_result_in_pair(messages: &[Message], results_index: usize, result: &ToolResult) -> bool {
+    matches!(
+        results_index.checked_sub(1).and_then(|index| messages.get(index)),
+        Some(Message::Assistant { calls, .. })
+            if calls.iter().any(|call| call.name == EDIT_TOOL_NAME
+                && call.provider_call_id == result.provider_call_id)
+    )
 }
 
 fn batch_pair_at(messages: &[Message], index: usize) -> bool {
@@ -474,7 +487,13 @@ fn trim_to_fit(
     let apply_cap = |projection: &mut Projection, cap: usize| {
         let results = original_results
             .iter()
-            .map(|result| shorten_result(result, cap))
+            .map(|result| {
+                if edit_result_in_pair(&projection.messages, results_index, result) {
+                    result.clone()
+                } else {
+                    shorten_result(result, cap)
+                }
+            })
             .collect();
         projection.messages[results_index] = Message::tool_results(results);
     };
@@ -567,6 +586,18 @@ fn forced_recovery_shorten(mut projection: Projection) -> (Projection, TrimSumma
         summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
     }
 
+    let immediate_edit_results: HashSet<_> = newest_results
+        .and_then(|index| match &projection.messages[index] {
+            Message::ToolResults(results) => Some(
+                results
+                    .iter()
+                    .filter(|result| edit_result_in_pair(&projection.messages, index, result))
+                    .map(|result| result.provider_call_id.clone())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
     let mut shortened = 0usize;
     let mut dropped_bytes = 0usize;
     {
@@ -577,6 +608,11 @@ fn forced_recovery_shorten(mut projection: Projection) -> (Projection, TrimSumma
             }
             if let Message::ToolResults(results) = message {
                 for result in results.iter_mut() {
+                    if Some(message_index) == newest_results
+                        && immediate_edit_results.contains(&result.provider_call_id)
+                    {
+                        continue;
+                    }
                     if result.bounded_text.len() > RECOVERY_RESULT_CAP_BYTES {
                         let before = result.bounded_text.len();
                         result.bounded_text =
@@ -603,11 +639,6 @@ impl Session {
         call_id: &str,
         policy: &segments::SegmentPolicy,
     ) -> bool {
-        if policy.tool_result_trim_bypass_extensions.is_empty()
-            && policy.tool_result_trim_bypass_paths.is_empty()
-        {
-            return false;
-        }
         let Some(Message::Assistant { calls, .. }) = results_index
             .checked_sub(1)
             .and_then(|index| self.history.get(index))
@@ -620,6 +651,14 @@ impl Session {
         else {
             return false;
         };
+        if call.name == EDIT_TOOL_NAME {
+            return true;
+        }
+        if policy.tool_result_trim_bypass_extensions.is_empty()
+            && policy.tool_result_trim_bypass_paths.is_empty()
+        {
+            return false;
+        }
         let Some(command) = tool_trims::command_from_arguments_json(&call.arguments_json) else {
             return false;
         };
@@ -832,6 +871,7 @@ impl Session {
                 .as_ref()
                 .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
             schedule: advertised.schedule,
+            edit: advertised.edit,
         };
         let window = cfg.context_window;
         let mut collapsed: HashSet<u64> = if management_enabled {
@@ -1040,11 +1080,17 @@ impl Session {
                     outcomes,
                 );
             }
-            if self.advertised_tools.shell && is_textual_shell_call(&response.text) {
-                let execute = self
-                    .turn_config
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.textual_tool_calls_execute);
+            if let Some(tool) = textual_tool_call(&response.text).filter(|tool| match *tool {
+                SHELL_TOOL_NAME => self.advertised_tools.shell,
+                EDIT_TOOL_NAME => self.advertised_tools.edit,
+                _ => false,
+            }) {
+                let execute = tool == SHELL_TOOL_NAME
+                    && !self.embedded_cli_edits
+                    && self
+                        .turn_config
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.textual_tool_calls_execute);
                 if execute && self.textual_tool_executions < 10 {
                     let mut response = response;
                     self.textual_tool_executions += 1;
@@ -1075,7 +1121,7 @@ impl Session {
                     return self.accept_native_response(response, outcomes);
                 }
                 if self.textual_tool_nudges < 2 {
-                    return self.nudge_textual_tool_call(response, outcomes);
+                    return self.nudge_textual_tool_call(response, tool, outcomes);
                 }
             }
             return self.finish_done(
@@ -1158,7 +1204,8 @@ impl Session {
             results: (0..slot_count).map(|_| None).collect(),
             queue: VecDeque::new(),
             schedule_queue: VecDeque::new(),
-            prepared: false,
+            next_slot: 0,
+            edit_committed: false,
             file_tracking: BatchFileTracking::Pending,
         });
         outcomes.push(Outcome::AnswerCompleted {
@@ -1168,14 +1215,12 @@ impl Session {
         self.advance_native_batch(outcomes)
     }
 
-    /// The model printed the shell call as JSON text instead of
-    /// emitting it through the tool channel (qwen2.5-coder via
-    /// Ollama, 2026-12-28). Do not execute prose: record the
-    /// assistant text, tell it to use the tool, and redispatch.
+    /// Replay the assistant prose as text and ask for a native call.
     /// Capped at two nudges per turn by the caller.
     fn nudge_textual_tool_call(
         &mut self,
         response: CompletedResponse,
+        tool: &str,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
         self.textual_tool_nudges += 1;
@@ -1191,9 +1236,9 @@ impl Session {
             usage: response.usage,
             disposition: AnswerDisposition::ToolBatch,
         });
-        outcomes.push(Outcome::Notice(
-            "the model printed a tool call as text; asking it to use the shell tool".into(),
-        ));
+        outcomes.push(Outcome::Notice(format!(
+            "the model printed a tool call as text; asking it to use the {tool} tool"
+        )));
         self.absorb_context_detection();
         let cfg = self.turn_config.clone().expect("committed turn");
         let key = match self.resolve_request_key(&cfg) {
@@ -1204,10 +1249,9 @@ impl Session {
             KeyResolution::NoKey => None,
             outcome => return self.native_error(&mid_turn_refusal_text(refusal_for(&outcome)), outcomes),
         };
-        let note = Message::user(
-            "[system note] That JSON was printed as text, so nothing ran. Emit the same call through the shell tool instead of printing it, then continue your task."
-                .to_string(),
-        );
+        let note = Message::user(format!(
+            "[system note] That JSON was printed as text, so nothing ran. Emit the same call through the {tool} tool instead of printing it, then continue your task."
+        ));
         let outbound = match self.build_outbound(&cfg, self.advertised_tools, [&note], ProjectionMode::Normal) {
             Ok(outbound) => outbound,
             Err(_) => {
@@ -1226,96 +1270,7 @@ impl Session {
         if self.pending_batch.is_none() {
             return PollEnd::Finished;
         }
-        if !self.pending_batch.as_ref().expect("checked above").prepared {
-            let count = self.pending_batch.as_ref().unwrap().slots.len();
-            for index in 0..count {
-                let (execution, is_schedule, args) = {
-                    let batch = self.pending_batch.as_ref().unwrap();
-                    let call = &batch.calls()[index];
-                    (
-                        batch.slots[index].execution,
-                        call.name == SCHEDULE_TOOL_NAME,
-                        call.decoded_arguments.clone(),
-                    )
-                };
-                if is_schedule {
-                    match args {
-                        Ok(NativeArguments::Schedule(args))
-                            if self.advertised_tools.schedule && args.requires_shell()
-                                && (!self.advertised_tools.shell || self.exec_scope.is_none()) =>
-                        {
-                            self.record_schedule_outcome(
-                                index,
-                                ToolStatus::Refused,
-                                ToolResultError::Execution,
-                                "scheduling a command or agent turn requires SHELL and a resolved shell",
-                                outcomes,
-                            );
-                        }
-                        Ok(NativeArguments::Schedule(args)) if self.advertised_tools.schedule => {
-                            self.pending_batch
-                                .as_mut()
-                                .unwrap()
-                                .schedule_queue
-                                .push_back((index, args));
-                        }
-                        _ if !self.advertised_tools.schedule => self.record_schedule_outcome(
-                            index,
-                            ToolStatus::Refused,
-                            ToolResultError::UnknownTool,
-                            "schedule was not advertised on this request",
-                            outcomes,
-                        ),
-                        Err(error) => self.record_schedule_outcome(
-                            index,
-                            ToolStatus::Refused,
-                            ToolResultError::InvalidArguments,
-                            &error.to_string(),
-                            outcomes,
-                        ),
-                        Ok(_) => self.record_schedule_outcome(
-                            index,
-                            ToolStatus::Refused,
-                            ToolResultError::InvalidArguments,
-                            "invalid schedule arguments",
-                            outcomes,
-                        ),
-                    }
-                    continue;
-                }
-                let prepared = match args {
-                    Ok(NativeArguments::Shell(args)) if self.advertised_tools.shell => self
-                        .prepare_native_execution(execution, args)
-                        .map_err(|reason| (ToolResultError::Preparation, reason)),
-                    Ok(_) => Err((
-                        ToolResultError::UnknownTool,
-                        "shell was not advertised on this request".into(),
-                    )),
-                    Err(error) => {
-                        let kind = match &error {
-                            CallArgumentError::InvalidArguments(_) => {
-                                ToolResultError::InvalidArguments
-                            }
-                            CallArgumentError::UnknownTool(_) => ToolResultError::UnknownTool,
-                        };
-                        Err((kind, error.to_string()))
-                    }
-                };
-                match prepared {
-                    Ok((request, executor)) => {
-                        let batch = self.pending_batch.as_mut().unwrap();
-                        batch.states[index] = SlotState::Prepared { request, executor };
-                        batch.queue.push_back(index);
-                    }
-                    Err((kind, reason)) => {
-                        self.refuse_slot(index, kind, reason, outcomes);
-                    }
-                }
-            }
-            if let Some(batch) = self.pending_batch.as_mut() {
-                batch.prepared = true;
-            }
-        }
+        self.prepare_native_segment(outcomes);
         self.advance_schedule(outcomes);
         loop {
             if self.exec_live.len() >= self.parallel_limit() {
@@ -1418,15 +1373,21 @@ impl Session {
                 }
             }
         }
-        let ready = self.pending_batch.as_ref().is_some_and(|batch| {
-            batch.prepared && batch.queue.is_empty() && self.exec_live.is_empty()
-                && batch.schedule_queue.is_empty()
-                && self
-                    .schedule_in_flight
-                    .as_ref()
-                    .is_none_or(|submission| submission.slot.is_none())
-        });
-        if ready {
+        let batch = self.pending_batch.as_ref().unwrap();
+        let drained = batch.queue.is_empty()
+            && self.exec_live.is_empty()
+            && batch.schedule_queue.is_empty()
+            && self
+                .schedule_in_flight
+                .as_ref()
+                .is_none_or(|submission| submission.slot.is_none());
+        if drained {
+            if batch.next_slot < batch.slots.len() {
+                // One edit per poll lets the host observe cancellation between
+                // writes and before admitting the next segment.
+                self.settle_edit_barrier(outcomes);
+                return PollEnd::Running;
+            }
             let missing: Vec<usize> = {
                 let batch = self.pending_batch.as_ref().unwrap();
                 batch
@@ -1441,7 +1402,7 @@ impl Session {
                     index,
                     ToolStatus::Failed,
                     Some(ToolResultError::Execution),
-                    "[gev shell: result missing at drain]".into(),
+                    "[gev: tool result missing at drain]".into(),
                     None,
                     ArtifactStatus::None,
                     Some(outcomes),
@@ -1450,6 +1411,171 @@ impl Session {
             return self.commit_native_batch(outcomes);
         }
         PollEnd::Running
+    }
+
+    fn prepare_native_segment(&mut self, outcomes: &mut Vec<Outcome>) {
+        let batch = self.pending_batch.as_ref().unwrap();
+        let start = batch.next_slot;
+        let end = batch.calls()[start..]
+            .iter()
+            .position(|call| self.advertised_tools.edit && call.name == EDIT_TOOL_NAME)
+            .map_or(batch.slots.len(), |offset| start + offset);
+        self.pending_batch.as_mut().unwrap().next_slot = end;
+        for index in start..end {
+            let (execution, name, args) = {
+                let batch = self.pending_batch.as_ref().unwrap();
+                let call = &batch.calls()[index];
+                (
+                    batch.slots[index].execution,
+                    call.name.clone(),
+                    call.decoded_arguments.clone(),
+                )
+            };
+            if name == SCHEDULE_TOOL_NAME {
+                match args {
+                    Ok(NativeArguments::Schedule(args))
+                        if self.advertised_tools.schedule
+                            && args.requires_shell()
+                            && (!self.advertised_tools.shell || self.exec_scope.is_none()) =>
+                    {
+                        self.record_schedule_outcome(
+                            index,
+                            ToolStatus::Refused,
+                            ToolResultError::Execution,
+                            "scheduling a command or agent turn requires SHELL and a resolved shell",
+                            outcomes,
+                        );
+                    }
+                    Ok(NativeArguments::Schedule(args)) if self.advertised_tools.schedule => {
+                        self.pending_batch
+                            .as_mut()
+                            .unwrap()
+                            .schedule_queue
+                            .push_back((index, args));
+                    }
+                    _ if !self.advertised_tools.schedule => self.record_schedule_outcome(
+                        index,
+                        ToolStatus::Refused,
+                        ToolResultError::UnknownTool,
+                        "schedule was not advertised on this request",
+                        outcomes,
+                    ),
+                    Err(error) => self.record_schedule_outcome(
+                        index,
+                        ToolStatus::Refused,
+                        ToolResultError::InvalidArguments,
+                        &error.to_string(),
+                        outcomes,
+                    ),
+                    Ok(_) => self.record_schedule_outcome(
+                        index,
+                        ToolStatus::Refused,
+                        ToolResultError::InvalidArguments,
+                        "invalid schedule arguments",
+                        outcomes,
+                    ),
+                }
+                continue;
+            }
+            if name != SHELL_TOOL_NAME || !self.advertised_tools.shell {
+                let error = self.diagnostic_field(&name, 128).text;
+                self.record_slot_at(
+                    index,
+                    ToolStatus::Refused,
+                    Some(ToolResultError::UnknownTool),
+                    format!("[gev: {error} was not advertised on this request]"),
+                    None,
+                    ArtifactStatus::None,
+                    Some(outcomes),
+                );
+                continue;
+            }
+            let prepared = match args {
+                Ok(NativeArguments::Shell(args)) => self
+                    .prepare_native_execution(execution, args)
+                    .map_err(|reason| (ToolResultError::Preparation, reason)),
+                Ok(_) => Err((ToolResultError::UnknownTool, "invalid shell tool".into())),
+                Err(error) => {
+                    let kind = match &error {
+                        CallArgumentError::InvalidArguments(_) => ToolResultError::InvalidArguments,
+                        CallArgumentError::UnknownTool(_) => ToolResultError::UnknownTool,
+                    };
+                    Err((kind, error.to_string()))
+                }
+            };
+            match prepared {
+                Ok((request, executor)) => {
+                    let batch = self.pending_batch.as_mut().unwrap();
+                    batch.states[index] = SlotState::Prepared { request, executor };
+                    batch.queue.push_back(index);
+                }
+                Err((kind, reason)) => {
+                    self.refuse_slot(index, kind, reason, outcomes);
+                }
+            }
+        }
+    }
+
+    fn settle_edit_barrier(&mut self, outcomes: &mut Vec<Outcome>) {
+        let batch = self.pending_batch.as_mut().unwrap();
+        let index = batch.next_slot;
+        batch.next_slot += 1;
+        let origin = batch.origin.clone();
+        let batch_id = batch.batch_id;
+        let tracking = std::mem::replace(&mut batch.file_tracking, BatchFileTracking::Pending);
+        self.emit_file_changes(&origin, batch_id, tracking, outcomes);
+
+        // A joined worker, including one from this batch, can still own
+        // custody. Refresh so reclaimed and explicitly abandoned rows release
+        // the fence, then refuse any write while custody remains unresolved.
+        self.refresh_custody_hold();
+        let (status, error, text) = if self.execution_active() {
+            (
+                ToolStatus::Refused,
+                Some(ToolResultError::Custody),
+                crate::edit::bounded_refusal(
+                    "Edit refused because earlier shell custody or cleanup is unresolved.",
+                ),
+            )
+        } else {
+            let call = &self.pending_batch.as_ref().unwrap().calls()[index];
+            match &call.decoded_arguments {
+                Ok(NativeArguments::Edit(args)) => match args.apply(Some(&self.worktree_dir())) {
+                    Ok(applied) => (
+                        ToolStatus::Succeeded,
+                        None,
+                        applied.message(args.edits.len()),
+                    ),
+                    Err(reason) => (
+                        ToolStatus::Refused,
+                        Some(ToolResultError::Execution),
+                        reason,
+                    ),
+                },
+                Err(error) => (
+                    ToolStatus::Refused,
+                    Some(ToolResultError::InvalidArguments),
+                    error.to_string(),
+                ),
+                Ok(_) => (
+                    ToolStatus::Refused,
+                    Some(ToolResultError::InvalidArguments),
+                    crate::edit::bounded_refusal("Invalid edit arguments."),
+                ),
+            }
+        };
+        if status == ToolStatus::Succeeded {
+            self.pending_batch.as_mut().unwrap().edit_committed = true;
+        }
+        self.record_slot_at(
+            index,
+            status,
+            error,
+            text,
+            None,
+            ArtifactStatus::None,
+            Some(outcomes),
+        );
     }
 
     fn advance_schedule(&mut self, outcomes: &mut Vec<Outcome>) {
@@ -1774,12 +1900,12 @@ impl Session {
             .as_ref()
             .map(|cfg| OutputLimits::configured(cfg.max_inline_output_bytes, cfg.max_inline_output_lines))
             .unwrap_or_default();
-        let is_schedule = self.pending_batch.as_ref().expect("active batch").calls()[index].name
-            == SCHEDULE_TOOL_NAME;
-        let text = if is_schedule {
-            text
-        } else {
+        let is_shell = self.pending_batch.as_ref().expect("active batch").calls()[index].name
+            == SHELL_TOOL_NAME;
+        let text = if is_shell {
             bounded_result(text, limits)
+        } else {
+            text
         };
         let log = self.log.clone();
         if self
@@ -1852,7 +1978,7 @@ impl Session {
         };
         let origin = batch.origin.clone();
         for (slot, call) in batch.slots.iter().zip(batch.calls()) {
-            if call.name != SCHEDULE_TOOL_NAME {
+            if call.name == SHELL_TOOL_NAME {
                 self.spool.cancel_execution(slot.execution);
             }
         }
@@ -1868,12 +1994,15 @@ impl Session {
                 .collect()
         };
         for index in missing {
-            let tool =
-                if self.pending_batch.as_ref().unwrap().calls()[index].name == SCHEDULE_TOOL_NAME {
-                    "schedule"
-                } else {
-                    "shell"
-                };
+            let tool = match self.pending_batch.as_ref().unwrap().calls()[index]
+                .name
+                .as_str()
+            {
+                SHELL_TOOL_NAME => SHELL_TOOL_NAME,
+                SCHEDULE_TOOL_NAME => SCHEDULE_TOOL_NAME,
+                EDIT_TOOL_NAME => EDIT_TOOL_NAME,
+                _ => "tool",
+            };
             self.record_slot_at(
                 index,
                 ToolStatus::Cancelled,
@@ -1884,7 +2013,14 @@ impl Session {
                 None,
             );
         }
-        self.pending_batch.take();
+        let batch = self.pending_batch.take().expect("cancelled batch");
+        if batch.edit_committed {
+            // A write already happened. Preserve the complete exchange for
+            // later replay, with terminal cancellation results for pending slots.
+            let results = batch.results.into_iter().map(Option::unwrap).collect();
+            self.history
+                .extend([batch.assistant, Message::tool_results(results)]);
+        }
         self.record_batch(&origin, count, "cancelled");
     }
 
@@ -2035,28 +2171,29 @@ fn bounded_result(text: String, limits: OutputLimits) -> String {
 }
 
 
-/// True when the whole answer is one JSON object naming the shell
-/// tool with a command argument — a tool call printed as prose.
-/// Strict on purpose: legitimate answers that merely show JSON
-/// (extra keys, surrounding prose, other tool names) do not match.
-fn is_textual_shell_call(text: &str) -> bool {
-    let trimmed = text.trim();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return false;
-    };
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    if object.len() != 2 || object.get("name").and_then(|v| v.as_str()) != Some("shell") {
-        return false;
+/// Recognize a bare tool invocation printed as text. Prose, fences and
+/// other tools remain ordinary answers.
+fn textual_tool_call(text: &str) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 2 {
+        return None;
     }
-    let Some(arguments) = object.get("arguments").and_then(|v| v.as_object()) else {
-        return false;
-    };
-    arguments
-        .get("command")
-        .and_then(|v| v.as_str())
-        .is_some_and(|command| !command.trim().is_empty())
+    let arguments = object.get("arguments")?.as_object()?;
+    match object.get("name")?.as_str()? {
+        SHELL_TOOL_NAME
+            if arguments
+                .get("command")?
+                .as_str()
+                .is_some_and(|cmd| !cmd.trim().is_empty()) =>
+        {
+            Some(SHELL_TOOL_NAME)
+        }
+        EDIT_TOOL_NAME if arguments.contains_key("path") && arguments.contains_key("edits") => {
+            Some(EDIT_TOOL_NAME)
+        }
+        _ => None,
+    }
 }
 
 /// The arguments object of a validated textual shell call, as JSON.
@@ -2190,19 +2327,27 @@ mod tests {
     #[test]
     fn textual_shell_call_detection_is_strict() {
         // The qwen2.5-coder/Ollama shape: bare JSON, nothing else.
-        assert!(super::is_textual_shell_call(
-            "{\"name\": \"shell\", \"arguments\": {\"command\": \"mkdir demo_project\"}}"
-        ));
+        assert_eq!(
+            super::textual_tool_call(
+                "{\"name\": \"shell\", \"arguments\": {\"command\": \"mkdir demo_project\"}}"
+            ),
+            Some(super::SHELL_TOOL_NAME)
+        );
         // Prose, fences, other tools and extra keys do not match.
-        assert!(!super::is_textual_shell_call("Here is the call: {\"name\": \"shell\"}"));
-        assert!(!super::is_textual_shell_call("```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n```"));
-        assert!(!super::is_textual_shell_call(
+        assert!(super::textual_tool_call("Here is the call: {\"name\": \"shell\"}").is_none());
+        assert!(super::textual_tool_call(
+            "```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n```"
+        )
+        .is_none());
+        assert!(super::textual_tool_call(
             "{\"name\": \"other\", \"arguments\": {\"command\": \"ls\"}}"
-        ));
-        assert!(!super::is_textual_shell_call(
+        )
+        .is_none());
+        assert!(super::textual_tool_call(
             "{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}, \"note\": \"hi\"}"
-        ));
-        assert!(!super::is_textual_shell_call("just an answer"));
+        )
+        .is_none());
+        assert!(super::textual_tool_call("just an answer").is_none());
     }
 
     #[test]
@@ -2279,6 +2424,42 @@ mod tests {
             function_extras: serde_json::Map::new(),
             decoded_arguments: Err(CallArgumentError::InvalidArguments("fixture".to_string())),
         }
+    }
+
+    #[test]
+    fn request_trimming_preserves_the_immediate_edit_diagnostic() {
+        let mut edit = call("edit-id");
+        edit.name = EDIT_TOOL_NAME.into();
+        let diagnostic = "complete edit diagnostic\n".repeat(100);
+        let make_projection = || Projection {
+            messages: vec![
+                Message::system("sys"),
+                Message::user("edit"),
+                Message::assistant(None, None, vec![edit.clone(), call("shell-id")]),
+                Message::tool_results(vec![
+                    result("edit-id", &diagnostic),
+                    result("shell-id", &"s".repeat(MAX_REQUEST_BYTES)),
+                ]),
+            ],
+            pinned: vec![true, true, false, false],
+        };
+        let cfg = AiConfig::default();
+        let (normal, normal_summary) =
+            trim_to_fit(&cfg, NativeTools::default(), make_projection()).unwrap();
+        let (recovery, recovery_summary) = forced_recovery_shorten(make_projection());
+        for (projection, summary) in [(normal, normal_summary), (recovery, recovery_summary)] {
+            let Message::ToolResults(results) = &projection.messages[3] else {
+                panic!("the immediate tool results disappeared");
+            };
+            assert_eq!(results[0].bounded_text, diagnostic);
+            assert!(results[1].bounded_text.ends_with(SHORTENED_OUTPUT));
+            assert_eq!(summary.shortened_results, 1);
+        }
+        let mut session = Session::new();
+        session.history = make_projection().messages;
+        let policy = segments::SegmentPolicy::from_config(&cfg);
+        assert!(session.tool_result_is_trim_bypassed(3, "edit-id", &policy));
+        assert!(!session.tool_result_is_trim_bypassed(3, "shell-id", &policy));
     }
 
     #[test]

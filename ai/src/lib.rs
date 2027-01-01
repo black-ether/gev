@@ -145,7 +145,6 @@ pub mod context;
 pub mod context_window;
 pub mod display;
 // The exact edit core is exercised directly until the native tool is wired up.
-#[cfg_attr(not(test), allow(dead_code))]
 mod edit;
 pub mod exec;
 #[cfg(unix)]

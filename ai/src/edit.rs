@@ -6,32 +6,15 @@ mod target;
 mod tests;
 
 use std::borrow::Cow;
-use std::fmt;
-use std::marker::PhantomData;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use crate::client::ExactEdit;
+#[cfg(test)]
+use crate::client::Replacement;
 
-const MAX_PAIRS: usize = 32;
+pub(crate) use diagnostic::refusal as bounded_refusal;
 const MATCH_LIMIT: usize = 5;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExactEdit {
-    path: String,
-    #[serde(deserialize_with = "decode_pairs")]
-    edits: Vec<Replacement>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Replacement {
-    old: String,
-    new: String,
-}
 
 /// The exact bytes validated and committed, available to a subsequent recorder.
 #[derive(Debug)]
@@ -41,31 +24,18 @@ pub(crate) struct AppliedEdit {
     pub(crate) after: Vec<u8>,
 }
 
-impl ExactEdit {
-    pub(crate) fn decode(arguments: &str) -> Result<Self, String> {
-        serde_json::from_str::<Object<Self>>(arguments)
-            .map(|object| object.0)
-            .map_err(|error| {
-                let reason = error.to_string();
-                let hint = if reason.starts_with("unknown field `old`, expected")
-                    || reason.starts_with("unknown field `new`, expected")
-                {
-                    " Wrap the pair in an \"edits\" array."
-                } else if reason.starts_with("unknown field `oldText`")
-                    || reason.starts_with("unknown field `old_string`")
-                    || reason.starts_with("unknown field `newText`")
-                    || reason.starts_with("unknown field `new_string`")
-                {
-                    " Use \"old\" and \"new\" in each pair."
-                } else if reason.starts_with("invalid type: map, expected a sequence") {
-                    " \"edits\" must be an array of {old, new} pairs."
-                } else {
-                    ""
-                };
-                diagnostic::refusal(&format!("Invalid edit arguments.{hint} {reason}"))
-            })
+impl AppliedEdit {
+    pub(crate) fn message(&self, pairs: usize) -> String {
+        format!(
+            "Applied {pairs} exact replacement(s) in {} ({} → {} bytes).",
+            diagnostic::display_path(&self.path),
+            self.before.len(),
+            self.after.len()
+        )
     }
+}
 
+impl ExactEdit {
     pub(crate) fn apply(&self, base: Option<&Path>) -> Result<AppliedEdit, String> {
         self.apply_with(
             base,
@@ -80,12 +50,7 @@ impl ExactEdit {
         write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
         before_recheck: impl FnOnce(),
     ) -> Result<AppliedEdit, String> {
-        if !(1..=MAX_PAIRS).contains(&self.edits.len()) {
-            return Err(diagnostic::refusal(&format!(
-                "\"edits\" must contain 1–{MAX_PAIRS} pairs (received {}).",
-                self.edits.len()
-            )));
-        }
+        self.validate_pair_count()?;
         let target = target::Snapshot::read(&self.path, base)?;
         let after = self.replacement_bytes(&target.path, &target.bytes)?;
         let (path, before) = target.commit(&after, write, before_recheck)?;
@@ -150,35 +115,6 @@ impl ExactEdit {
         }
         Ok(splice(text, raw, &spans, &news))
     }
-}
-
-// Derived structs accept positional sequences. Require maps while retaining
-// serde's duplicate/unknown field checks and streaming JSON decoding.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectVisitor(PhantomData))
-    }
-}
-
-fn decode_pairs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Replacement>, D::Error> {
-    Vec::<Object<Replacement>>::deserialize(deserializer)
-        .map(|pairs| pairs.into_iter().map(|pair| pair.0).collect())
 }
 
 #[derive(Clone)]

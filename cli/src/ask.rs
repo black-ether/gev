@@ -319,6 +319,7 @@ pub(super) fn run_turn(
     announce: &str,
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
+    allow_edit: bool,
     quiet: bool,
     schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
 ) -> Result<String, i32> {
@@ -328,7 +329,12 @@ pub(super) fn run_turn(
     let setting = Setting::resolve(cfg, kind, log, no_log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
-    let interrupt = schedule.as_ref().and_then(|_| crate::embedded::interrupt::Interrupt::install().ok());
+    if allow_edit {
+        driver.enable_embedded_cli_edits();
+    }
+    let interrupt = (schedule.is_some() || (allow_edit && cfg.edit_tool))
+        .then(|| crate::embedded::interrupt::Interrupt::install().ok())
+        .flatten();
     let interrupted = || interrupt.as_ref().is_some_and(|interrupt| interrupt.latch().load(std::sync::atomic::Ordering::Acquire));
     if let Some(submit) = schedule {
         driver

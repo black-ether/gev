@@ -128,6 +128,7 @@ pub(crate) fn run_one_shot(
         let mut driver = Driver::new_embedded(
             ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
         );
+        driver.enable_embedded_cli_edits();
         if let Some(submit) = ask.schedule {
             driver
                 .attach_schedule_submitter(submit)
@@ -429,6 +430,7 @@ impl EmbeddedOwner {
             // The platform factories return fixed registry failure labels.
             Err(reason) => return Err((sink, live, format!("gev: could not bind the embedded shell owner: {reason}\n"))),
         };
+        owner.driver.enable_embedded_cli_edits();
         owner.live = live;
         owner.quiet = ask.quiet;
         owner.report = true;
@@ -697,6 +699,7 @@ impl ShellChat {
         let collapse_trigger_percent = config.collapse_trigger_percent;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
         let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
+        owner.driver.enable_embedded_cli_edits();
         owner.report = true;
         owner.quiet = quiet;
         owner.diagnostics = None;

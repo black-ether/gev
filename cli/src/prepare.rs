@@ -455,6 +455,7 @@ pub(super) fn dispatch_plain_after_prepare(
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
+        true,
         quiet,
         schedule,
     )

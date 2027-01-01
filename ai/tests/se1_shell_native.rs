@@ -10,6 +10,419 @@ fn schedule_call(index: usize, id: &str, args: &str) -> serde_json::Value {
 }
 
 #[test]
+fn edit_requires_both_host_permission_and_the_profile_switch() {
+    use gev_ai::client::{Message, ToolResultError};
+
+    for (opt_in, profile_on) in [(false, true), (true, false)] {
+        let tmp = TempDir::new("edit-not-advertised");
+        let path = tmp.0.join("fixture.txt");
+        std::fs::write(&path, "original").unwrap();
+        let stub = start_stub(vec![
+            tool_reply(
+                &[
+                    edit_call(0, "unsupported-edit", "fixture.txt", "original", "changed"),
+                    native_call(1, "shell", r#"{"command":"ordinary shell call"}"#),
+                ],
+                "",
+                (0, 0),
+            ),
+            reply_one("done"),
+        ]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.edit_tool = profile_on;
+        let mock = Arc::new(MockExecutor::new());
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            None,
+            Some(mock.clone()),
+        );
+        session.set_host_prompt(String::new(), gev_ai::context::HostPromptKind::Cli);
+        if opt_in {
+            session.enable_embedded_cli_edits();
+        }
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(!outcomes
+            .iter()
+            .any(|event| matches!(event, Outcome::ExecutionRefused { .. })));
+        let results = session
+            .history()
+            .iter()
+            .find_map(|message| match message {
+                Message::ToolResults(results) => Some(results),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(results[0].error, Some(ToolResultError::UnknownTool));
+        let first: serde_json::Value =
+            serde_json::from_slice(&lock_unpoisoned(&stub.bodies)[0]).unwrap();
+        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(first["tools"][0]["function"]["name"], "shell");
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+}
+
+#[test]
+fn embedded_cli_nudges_prose_shell_and_edit_even_with_legacy_execution_enabled() {
+    let tmp = TempDir::new("edit-native-only");
+    let path = tmp.0.join("fixture.txt");
+    std::fs::write(&path, "original").unwrap();
+    let shell_prose = r#"{"name":"shell","arguments":{"command":"prose must not run"}}"#;
+    let edit_prose = r#"{"name":"edit","arguments":{"path":"fixture.txt","edits":[{"old":"original","new":"changed"}]}}"#;
+    let stub = start_stub(vec![
+        reply_one(shell_prose),
+        reply_one(edit_prose),
+        reply_one("done"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.textual_tool_calls_execute = true;
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    wait_turn_end(&mut session);
+    assert_eq!(mock.calls(), 0);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    for (index, prose, tool) in [(1, shell_prose, "shell"), (2, edit_prose, "edit")] {
+        let follow: serde_json::Value = serde_json::from_slice(&bodies[index]).unwrap();
+        let messages = follow["messages"].as_array().unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message["role"] == "assistant" && message["content"] == prose));
+        assert!(messages
+            .iter()
+            .all(|message| message.get("tool_calls").is_none() && message["role"] != "tool"));
+        assert!(messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("through the {tool} tool")));
+    }
+}
+
+#[test]
+fn edit_mismatch_reaches_the_model_with_the_complete_diagnostic_and_original_id() {
+    use gev_ai::client::{Message, ToolStatus};
+
+    let tmp = TempDir::new("edit-diagnostic");
+    let path = tmp.0.join("fixture.txt");
+    std::fs::write(&path, "unique start\n    value = 1;\nunique end\n").unwrap();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[edit_call(
+                0,
+                "provider-miss-id",
+                "fixture.txt",
+                "unique start\n    value = 2;\nunique end",
+                "new",
+            )],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, false);
+    cfg.max_inline_output_bytes = 32;
+    cfg.max_inline_output_lines = 1;
+    cfg.intelligent_tool_result_trim = gev_ai::client::IntelligentToolResultTrim::On;
+    cfg.intelligent_tool_result_trim_threshold_bytes = 1;
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    wait_turn_end(&mut session);
+    let result = session
+        .history()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults(results) => results.first(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Refused);
+    assert_eq!(result.provider_call_id, "provider-miss-id");
+    assert!(
+        result
+            .bounded_text
+            .contains("unique start\n    value = 1;\nunique end"),
+        "{}",
+        result.bounded_text
+    );
+    assert!(result.bounded_text.contains("Nothing written to the target."));
+    let follow: serde_json::Value =
+        serde_json::from_slice(&lock_unpoisoned(&stub.bodies)[1]).unwrap();
+    let messages = follow["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message["tool_call_id"] == "provider-miss-id"
+            && message["content"] == result.bounded_text));
+}
+
+#[test]
+fn edit_waits_for_prior_schedule_settlement_and_orders_later_submissions() {
+    use gev_ai::client::{Message, ToolStatus};
+    use gev_ai::schedule::{ScheduleError, ScheduleKind, ScheduleReceipt, ScheduleTrigger};
+    use std::sync::mpsc;
+
+    let tmp = TempDir::new("edit-schedule");
+    let path = tmp.0.join("fixture.txt");
+    std::fs::write(&path, "before").unwrap();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                schedule_call(0, "prior", r#"{"delay":10,"action":"tada"}"#),
+                edit_call(1, "edit", "fixture.txt", "before", "after"),
+                schedule_call(2, "later", r#"{"delay":11,"action":"tada"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false);
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
+    session.enable_embedded_cli_edits();
+    let (submitted, submissions) = mpsc::channel();
+    let submit_path = path.clone();
+    session
+        .attach_schedule_submitter(Arc::new(move |request, _, _| {
+            let (finish, receiver) = mpsc::channel();
+            submitted
+                .send((
+                    request.delay_seconds(),
+                    std::fs::read_to_string(&submit_path).unwrap(),
+                    finish,
+                ))
+                .unwrap();
+            Ok(receiver)
+        }))
+        .unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let mut prior = None;
+    drive_until(&mut session, |_| {
+        prior = submissions.try_recv().ok();
+        prior.is_some()
+    });
+    let (delay, snapshot, finish) = prior.unwrap();
+    assert_eq!((delay, snapshot.as_str()), (10, "before"));
+    assert!(session.poll().is_empty());
+    assert!(submissions.try_recv().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+    finish
+        .send(Err(ScheduleError::Unconfirmed("lost response".into())))
+        .unwrap();
+    let mut later = None;
+    drive_until(&mut session, |_| {
+        later = submissions.try_recv().ok();
+        later.is_some()
+    });
+    let (delay, snapshot, finish) = later.unwrap();
+    assert_eq!((delay, snapshot.as_str()), (11, "after"));
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+    finish
+        .send(Ok(ScheduleReceipt {
+            job_id: "later-job".into(),
+            trigger: ScheduleTrigger::Once { delay: 11 },
+            action: ScheduleKind::Tada,
+        }))
+        .unwrap();
+    wait_turn_end(&mut session);
+    let results = session
+        .history()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(results[0].status, ToolStatus::Failed);
+    assert!(results[0]
+        .bounded_text
+        .contains("Check `gev jobs` before requesting another submission"));
+    assert_eq!(results[1].status, ToolStatus::Succeeded);
+    assert!(results[2].bounded_text.contains("later-job"));
+}
+
+#[test]
+fn edit_checks_same_batch_shell_custody_after_settlement() {
+    use gev_ai::client::{Message, ToolResultError, ToolStatus};
+    use gev_ai::exec::CustodyPhase;
+
+    for phase in [Some(CustodyPhase::Unresolved), None, Some(CustodyPhase::Reclaimed), Some(CustodyPhase::Abandoned)] {
+        let released = matches!(phase, Some(CustodyPhase::Reclaimed | CustodyPhase::Abandoned));
+        let tmp = TempDir::new("edit-custody");
+        let path = tmp.0.join("fixture.txt");
+        std::fs::write(&path, "original").unwrap();
+        let stub = start_stub(vec![
+            tool_reply(
+                &[
+                    native_call(0, "shell", r#"{"command":"worker"}"#),
+                    edit_call(1, "edit", "fixture.txt", "original", "changed"),
+                ],
+                "",
+                (0, 0),
+            ),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, true);
+        let executor: Arc<dyn ShellExecutor> = if let Some(phase) = phase {
+            let mock = Arc::new(MockExecutor::new());
+            mock.mint_custody_in_phase(phase);
+            mock
+        } else {
+            ProbeExecutor::new(|req, _| {
+                let mut result = ExecResult::new(req.execution_id, ExecOutcome::Exited(0));
+                result.cleanup = CleanupStatus::SurvivorsPossible;
+                result
+            })
+        };
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(executor));
+        session.enable_embedded_cli_edits();
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), if released { "changed" } else { "original" });
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|event| matches!(event, Outcome::ExecutionCompleted { .. }))
+                .count(),
+            1
+        );
+        let results = session
+            .history()
+            .iter()
+            .find_map(|message| match message {
+                Message::ToolResults(results) => Some(results),
+                _ => None,
+            })
+            .unwrap();
+        if released {
+            assert_eq!(results[1].status, ToolStatus::Succeeded);
+        } else {
+            assert_eq!(results[1].status, ToolStatus::Refused);
+            assert_eq!(results[1].error, Some(ToolResultError::Custody));
+            assert!(results[1].bounded_text.contains("custody or cleanup is unresolved"));
+        }
+        assert_eq!(session.abandon_custody().is_none(), released);
+    }
+}
+
+#[test]
+fn edit_cancellation_skips_pending_writes_and_preserves_a_committed_exchange() {
+    use gev_ai::client::{Message, NativeArguments, ToolStatus};
+    use gev_ai::schedule::{ScheduleKind, ScheduleReceipt, ScheduleTrigger};
+    use std::sync::mpsc;
+
+    for commit_first in [false, true] {
+        let tmp = TempDir::new("edit-cancel");
+        let path = tmp.0.join("fixture.txt");
+        std::fs::write(&path, "original").unwrap();
+        let stub = start_stub(vec![tool_reply(
+            &[
+                schedule_call(0, "gate", r#"{"delay":10,"action":"tada"}"#),
+                edit_call(1, "first", "fixture.txt", "original", "first write"),
+                edit_call(2, "second", "fixture.txt", "first write", "second write"),
+            ],
+            "",
+            (0, 0),
+        )]);
+        let cfg = config(&tmp, &stub.base_url, false);
+        let logger = make_logger(&tmp);
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            Some(logger.clone()),
+            None,
+        );
+        session.enable_embedded_cli_edits();
+        session.enable_state_persistence();
+        let (submitted, submissions) = mpsc::channel();
+        session
+            .attach_schedule_submitter(Arc::new(move |_, _, cancelled| {
+                let (finish, receiver) = mpsc::channel();
+                submitted.send((finish, cancelled)).unwrap();
+                Ok(receiver)
+            }))
+            .unwrap();
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let mut submission = None;
+        drive_until(&mut session, |_| {
+            submission = submissions.try_recv().ok();
+            submission.is_some()
+        });
+        let (finish, cancelled) = submission.unwrap();
+        if commit_first {
+            finish
+                .send(Ok(ScheduleReceipt {
+                    job_id: "gate-job".into(),
+                    trigger: ScheduleTrigger::Once { delay: 10 },
+                    action: ScheduleKind::Tada,
+                }))
+                .unwrap();
+            drive_until(&mut session, |_| {
+                std::fs::read_to_string(&path).unwrap() == "first write"
+            });
+        }
+        session.cancel();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            if commit_first {
+                "first write"
+            } else {
+                "original"
+            }
+        );
+        assert!(session.poll().is_empty());
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+        session.save_state().unwrap();
+        drop(session);
+        let rows = events(&logger);
+        let results = events_of(&rows, "native_result");
+        let status = |id| {
+            results
+                .iter()
+                .find(|row| row["provider_call_id"] == id)
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(
+            status("first"),
+            if commit_first {
+                "succeeded"
+            } else {
+                "cancelled"
+            }
+        );
+        assert_eq!(status("second"), "cancelled");
+        if commit_first {
+            let resumed = Session::resume(logger.session_dir()).unwrap();
+            assert!(resumed.history().iter().any(|message| matches!(message,
+                Message::Assistant { calls, .. } if matches!(&calls[1].decoded_arguments, Ok(NativeArguments::Edit(_)))
+            )));
+            let results = resumed
+                .history()
+                .iter()
+                .find_map(|message| match message {
+                    Message::ToolResults(results) => Some(results),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(results[1].status, ToolStatus::Succeeded);
+            assert_eq!(results[2].status, ToolStatus::Cancelled);
+        }
+    }
+}
+
+#[test]
 fn schedule_mixed_batch_orders_submissions_and_waits_for_every_result() {
     use gev_ai::schedule::{ScheduleKind, ScheduleReceipt, ScheduleTrigger};
     use std::sync::mpsc;

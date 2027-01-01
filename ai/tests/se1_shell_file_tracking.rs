@@ -111,6 +111,52 @@ fn file_changes(
 }
 
 #[test]
+fn file_tracking_closes_and_reopens_at_edit_barriers() {
+    if !git_available() {
+        return;
+    }
+    let repo = TempDir::new("file-tracking-edit-barrier");
+    let root = repo.0.path();
+    init_git_repo(root);
+    std::fs::write(root.join("edit.txt"), "original\n").unwrap();
+    commit_git_repo(root, "initial");
+
+    let tmp = TempDir::new("file-tracking-edit-config");
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                native_call(0, "before", r#"{"command":"before"}"#),
+                edit_call(1, "edit", "edit.txt", "original", "changed\nextra"),
+                native_call(2, "after", r#"{"command":"after"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let before = root.join("before.txt");
+    let after = root.join("after.txt");
+    let executor = Arc::new(FileTrackingExecutor::new(vec![
+        Box::new(move || std::fs::write(before, "before\n").unwrap()),
+        Box::new(move || std::fs::write(after, "after\n").unwrap()),
+    ]));
+    let mut session = shell_session(&cfg, scope(&repo, shell_file(&tmp)), None, Some(executor));
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let changes = file_changes(&wait_turn_end(&mut session));
+    assert_eq!(
+        std::fs::read_to_string(root.join("edit.txt")).unwrap(),
+        "changed\nextra\n"
+    );
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].3.len(), 1);
+    assert_eq!(changes[0].3[0].path, "before.txt");
+    assert_eq!(changes[1].3.len(), 1);
+    assert_eq!(changes[1].3[0].path, "after.txt");
+}
+
+#[test]
 fn file_tracking_batch_reports_created_modified_deleted_files_and_logs_event() {
     if !git_available() {
         return;

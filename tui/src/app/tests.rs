@@ -488,6 +488,7 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         shell_timeout_seconds: 300,
         recording: true,
         schedule_tool: gev_ai::schedule::DEFAULT_SCHEDULE_TOOL,
+        edit_tool: true,
         markdown: true,
         quiet: false,
         config_path: None,

@@ -1,8 +1,9 @@
-//! Per-batch worktree snapshots and deltas.
+//! Worktree snapshots and deltas for observed shell groups.
 //!
-//! Collection is best-effort: every failure disables tracking for the batch
-//! without touching the execution path. Snapshots are taken only at the two
-//! batch boundaries in `Session`.
+//! Collection is best-effort. Session captures at shell admission and closes
+//! the observation at the next edit or batch drain. An already dirty tracked
+//! file can change without affecting its status or numstat, and an untracked
+//! file can change without affecting its line count or binary classification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
