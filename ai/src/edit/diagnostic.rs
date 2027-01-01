@@ -474,11 +474,15 @@ fn line_score(expected: &str, actual: &str) -> usize {
     if expected.len() > FOLD_LINE_BYTES || actual.len() > FOLD_LINE_BYTES {
         // Long common prefixes establish a useful location. They do not
         // establish equality or make a truncated block copyable.
+        let head = prefix(expected, ANCHOR_BYTES);
         return usize::from(
-            expected
-                .as_bytes()
-                .get(..ANCHOR_BYTES)
-                .is_some_and(|prefix| actual.as_bytes().starts_with(prefix)),
+            actual.starts_with(head)
+                && head
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .take(20)
+                    .count()
+                    == 20,
         );
     }
     if expected.trim() == actual.trim() {

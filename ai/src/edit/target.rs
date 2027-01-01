@@ -12,6 +12,7 @@ pub(super) struct Snapshot {
     pub(super) bytes: Vec<u8>,
     permissions: Permissions,
     identity: FileIdentity,
+    original: File,
 }
 
 impl Snapshot {
@@ -52,15 +53,16 @@ impl Snapshot {
             bytes,
             permissions,
             identity,
+            original: file,
         })
     }
 
     pub(super) fn commit(
-        &self,
+        self,
         bytes: &[u8],
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         before_recheck: impl FnOnce(),
-    ) -> Result<(), String> {
+    ) -> Result<(PathBuf, Vec<u8>), String> {
         let parent = self.path.parent().expect("a regular file has a parent");
         let (stage, mut file) =
             Stage::create(parent).map_err(|error| self.io_refusal("create staging file", error))?;
@@ -72,11 +74,22 @@ impl Snapshot {
 
         before_recheck();
         self.recheck()?;
-        stage.replace(&self.path).map_err(|error| {
+        let Self {
+            original,
+            requested,
+            path,
+            bytes,
+            ..
+        } = self;
+        // Keep the original identity alive through the check, even if a
+        // writer unlinks it. Close our final handle before replacing on Windows.
+        drop(original);
+        stage.replace(&path).map_err(|error| {
             #[cfg(windows)]
-            let error = classify_replace_error(&self.path, error);
-            self.io_refusal("replace target", error)
-        })
+            let error = classify_replace_error(&path, error);
+            io_refusal(&requested, "replace target", error)
+        })?;
+        Ok((path, bytes))
     }
 
     fn recheck(&self) -> Result<(), String> {

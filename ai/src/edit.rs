@@ -88,10 +88,10 @@ impl ExactEdit {
         }
         let target = target::Snapshot::read(&self.path, base)?;
         let after = self.replacement_bytes(&target.path, &target.bytes)?;
-        target.commit(&after, write, before_recheck)?;
+        let (path, before) = target.commit(&after, write, before_recheck)?;
         Ok(AppliedEdit {
-            path: target.path,
-            before: target.bytes,
+            path,
+            before,
             after,
         })
     }
