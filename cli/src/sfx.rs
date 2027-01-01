@@ -38,9 +38,10 @@ const TYPING_CLIPS: &[(&[u8], Duration)] = &[
     ),
 ];
 
-/// Git clips (freesound.org, optimized to 16 kHz mono like the
-/// typing clips): space-missile launch for `git push`, success
-/// chime for `git commit`. Played instead of a typing clip.
+/// Git clips (16 kHz mono like the typing clips): synthesized
+/// launch rumble for `git push` (replaced a CC BY-NC freesound
+/// clip, 2027-01-01), CC0 freesound success chime for
+/// `git commit`. Played instead of a typing clip.
 const GIT_PUSH_CLIP: (&[u8], Duration) = (
     include_bytes!("../assets/sfx/git-push-missile.wav"),
     Duration::from_millis(1_700),
