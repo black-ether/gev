@@ -391,6 +391,133 @@ fn run_response(response: Vec<u8>) -> (Vec<AiEvent>, Stub) {
     (events, stub)
 }
 
+fn recorded_response(events: &[String], advertised: bool, embedded: bool, secret: Option<&str>) -> Value {
+    use gev_ai::ailog::{bootstrap_embedded_logger, AiLogger, RequestTrace, TargetInfo};
+
+    static EMBEDDED_RECORDER: Mutex<()> = Mutex::new(());
+    let _embedded_guard = embedded.then(|| lock_unpoisoned(&EMBEDDED_RECORDER));
+    let stub = start_stub(StubScript::close(sse_response(events, true)));
+    let temp = gev_ai::temp::TestDir::new("ordered-response");
+    let (logger, close) = if embedded {
+        #[cfg(unix)]
+        let base = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = temp.path();
+        let (logger, close) = bootstrap_embedded_logger(base.as_ref(), &gev_ai::ailog::new_session_id(), || {
+            Some((Vec::new(), json!({"host":"test"})))
+        }).unwrap();
+        (logger, Some(close))
+    } else {
+        (AiLogger::create(temp.path()).unwrap(), None)
+    };
+    logger.add_secret(secret);
+    let cfg = cfg(&stub.base_url);
+    // RequestTrace's public compatibility recorder accepts small canonical
+    // request bodies. The stub needs only a minimal tool declaration.
+    let mut request = json!({"model":cfg.model,"stream":true,"messages":[{"role":"user","content":"test"}]});
+    if advertised {
+        request["tools"] = json!([{"type":"function","function":{"name":"shell"}}]);
+    }
+    let body = serde_json::to_vec(&request).unwrap();
+    let target = TargetInfo { kind: "document", ranges: Vec::new(), breadcrumb: String::new() };
+    logger.turn_start(1, "test", &target, Value::Null);
+    logger.request_start(1, 1, &body, "stub", &cfg.model, &cfg.base_url);
+    let (tx, rx) = mpsc::channel();
+    let trace = RequestTrace { logger: logger.clone(), turn_id: 1, request_id: 1 };
+    let worker = spawn_native_request(
+        cfg, None, body, tx, Arc::new(AtomicBool::new(false)), advertised, Some(trace), None,
+    );
+    let received = collect_events(&rx, Duration::from_secs(10));
+    assert!(matches!(received.last(), Some(AiEvent::Done { .. } | AiEvent::Completed(_))), "{received:?}");
+    worker.join().unwrap();
+    logger.turn_end(1, "answered");
+    if let Some(close) = close {
+        close.begin_close();
+        assert!(close.wait_finished(Instant::now() + Duration::from_secs(10)));
+        let (status, error) = close.wait_detailed(Duration::from_millis(100));
+        assert_eq!(status, gev_ai::ailog::RecordingStatus::Complete, "{error:?}");
+    }
+    stub.finish();
+    let text = std::fs::read_to_string(logger.session_dir().join("payloads/t1-r1-response.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn recorder_distinguishes_stream_order_with_identical_assembled_text() {
+    let reason = choice_event(json!({"reasoning_content":"think\n"}), None);
+    let visible = choice_event(json!({"content":"progress\n\nnext paragraph"}), None);
+    for (advertised, embedded) in [(false, false), (true, false), (false, true), (true, true)] {
+        let end = if advertised {
+            choice_event(call_delta(0, Some("call"), Some("function"), Some("shell"), Some("{}")), Some("tool_calls"))
+        } else {
+            choice_event(json!({}), Some("stop"))
+        };
+        let first = recorded_response(&[reason.clone(), visible.clone(), end.clone()], advertised, embedded, None);
+        let second = recorded_response(&[visible.clone(), reason.clone(), end.clone()], advertised, embedded, None);
+        assert_eq!(first["content"], "progress\n\nnext paragraph");
+        assert_eq!(first["reasoning"], "think\n");
+        assert_eq!(first["content"], second["content"]);
+        assert_eq!(first["reasoning"], second["reasoning"]);
+        let role = if advertised { "commentary" } else { "assistant" };
+        let thinking = |frame| json!({"frame":frame,"role":"thinking","source":"reasoning","bytes":[0,6]});
+        let text = |frame| json!({"frame":frame,"role":role,"source":"content","bytes":[0,24]});
+        let expected = |mut segments: Vec<Value>| {
+            if advertised {
+                segments.push(json!({"frame":2,"role":"tool_batch"}));
+            }
+            json!({"version":1,"segments":segments})
+        };
+        assert_eq!(first["narration"], expected(vec![thinking(0), text(1)]));
+        assert_eq!(second["narration"], expected(vec![text(0), thinking(1)]));
+    }
+}
+
+#[test]
+fn recorder_preserves_coframed_output_and_one_boundary_for_parallel_calls() {
+    let encrypted = json!({"type":"reasoning.encrypted","data":"opaque-not-for-the-log","index":0});
+    let summary = json!({"type":"reasoning.summary","summary":"résumé\n\n","index":1});
+    let events = [
+        choice_event(json!({"reasoning_details":[encrypted],"content":"A\n"}), None),
+        choice_event(json!({"reasoning_details":[encrypted,summary]}), None),
+        choice_event(call_delta(1, Some("second"), Some("function"), Some("shell"), Some("{}")), None),
+        choice_event(json!({"reasoning":"tail","content":"\nB","reasoning_details":[encrypted,summary]}), None),
+        choice_event(call_delta(0, Some("first"), Some("function"), Some("shell"), Some("{}")), Some("tool_calls")),
+    ];
+    let response = recorded_response(&events, true, false, None);
+    assert_eq!(response["content"], "A\n\nB");
+    assert_eq!(response["reasoning"], "tail");
+    assert_eq!(response["reasoning_detail_text"], "résumé\n\n");
+    assert_eq!(response["native"]["tool_calls"][0]["provider_call_id"], "first");
+    assert_eq!(response["native"]["tool_calls"][1]["provider_call_id"], "second");
+    assert_eq!(response["narration"]["segments"], json!([
+        {"frame":0,"role":"thinking","fidelity":"encrypted"},
+        {"frame":0,"role":"commentary","source":"content","bytes":[0,2]},
+        {"frame":1,"role":"thinking","source":"reasoning_detail_text","bytes":[0,10]},
+        {"frame":2,"role":"tool_batch"},
+        {"frame":3,"role":"thinking","source":"reasoning","bytes":[0,4]},
+        {"frame":3,"role":"commentary","source":"content","bytes":[2,4]},
+    ]));
+    assert!(!response.to_string().contains("opaque-not-for-the-log"));
+}
+
+#[test]
+fn recorder_withholds_spans_into_redacted_text_across_stream_boundaries() {
+    let events = [
+        choice_event(json!({"content":"prefix test-"}), None),
+        choice_event(json!({"reasoning":"thinking"}), None),
+        choice_event(json!({"content":"canary suffix"}), Some("stop")),
+    ];
+    for embedded in [false, true] {
+        let response = recorded_response(&events, false, embedded, Some("test-canary"));
+        assert_eq!(response["content"], "prefix [redacted] suffix");
+        assert_eq!(response["narration"]["segments"], json!([
+            {"frame":0,"role":"assistant","fidelity":"redacted"},
+            {"frame":1,"role":"thinking","source":"reasoning","bytes":[0,8]},
+            {"frame":2,"role":"assistant","fidelity":"redacted"},
+        ]));
+    }
+}
+
 fn completed(events: &[AiEvent]) -> &CompletedResponse {
     events
         .iter()

@@ -352,9 +352,9 @@ fn recorded_reasoning_preserves_provider_newlines_verbatim() {
     ]
     .iter()
     .map(|token| reasoning_delta(token))
-    .chain([content_delta("Done."), usage_chunk(12, 4)])
+    .chain([content_delta("Done.\n"), content_delta("\nNext paragraph."), usage_chunk(12, 4)])
     .collect();
-    let stub = start_stub(vec![sse_response(&events)]);
+    let stub = start_stub(vec![sse_response(&events), reply(&["Follow-up answer."], (20, 5))]);
     let cfg = load_stub_config(&tmp, &stub.base_url);
     let log_base = tmp.0.join("logs");
     let logger = AiLogger::create(&log_base).expect("the log session creates");
@@ -367,26 +367,35 @@ fn recorded_reasoning_preserves_provider_newlines_verbatim() {
     let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
     assert_eq!(outcome, SendOutcome::Dispatched);
     let _ = drive(&mut session);
+    let first_sidecar = session_dir.join("payloads/t1-r1-response.json");
+    let first_bytes = std::fs::read(&first_sidecar).unwrap();
+    let next = "Follow up.";
+    assert_eq!(session.send(next, pending(&session, &cfg, next), &document_target()), SendOutcome::Dispatched);
+    let _ = drive(&mut session);
     drop(session);
 
-    let payloads = session_dir.join("payloads");
-    let response_file = std::fs::read_dir(&payloads)
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| path.file_name().unwrap().to_string_lossy().contains("response"))
-        .expect("a response sidecar exists");
-    let response: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&response_file).unwrap()).unwrap();
+    assert_eq!(std::fs::read(first_sidecar).unwrap(), first_bytes);
+    let response: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
     assert_eq!(response["reasoning"], raw);
+    assert_eq!(response["content"], "Done.\n\nNext paragraph.");
+    assert_eq!(response["narration"]["segments"], serde_json::json!([
+        {"frame":0,"role":"thinking","source":"reasoning","bytes":[0,raw.len()]},
+        {"frame":1,"role":"assistant","source":"content","bytes":[0,22]},
+    ]));
 
     let event_log = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
-    let request_end = event_log
+    let events = event_log
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|row| row["kind"] == "request_end")
+        .collect::<Vec<_>>();
+    let request_end = events.iter().find(|row| row["kind"] == "request_end")
         .expect("request_end recorded");
     assert_eq!(request_end["response"], "payloads/t1-r1-response.json");
+    for turn_id in [1, 2] {
+        let end = events.iter().find(|row| row["kind"] == "turn_end" && row["turn_id"] == turn_id).unwrap();
+        assert_eq!(end["outcome"], "answered");
+        assert_eq!(end["answer_request_id"], 1);
+    }
 }
 
 // ---- Proof 3: multi-turn conversation ---------------
@@ -701,7 +710,7 @@ fn cancel_after_headers_claims_real_status_and_usage() {
         let mut buf = [0u8; 8192];
         let _ = stream.read(&mut buf);
         let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" tail\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
         );
         let _ = stream.flush();
         // Silent until the client closes at cancel.
@@ -731,7 +740,7 @@ fn cancel_after_headers_claims_real_status_and_usage() {
         let outcomes = session.poll();
         if outcomes
             .iter()
-            .any(|o| matches!(o, Outcome::AnswerDelta(t) if t == "partial"))
+            .any(|o| matches!(o, Outcome::AnswerDelta(t) if t == " tail"))
         {
             break;
         }
@@ -762,6 +771,18 @@ fn cancel_after_headers_claims_real_status_and_usage() {
         request_end["usage"]["prompt_tokens"], 7,
         "the claim carries the received usage: {request_end}"
     );
+    let turn_end = records.iter().find(|r| r["kind"] == "turn_end").unwrap();
+    assert_eq!(turn_end["outcome"], "cancelled");
+    assert!(turn_end.get("answer_request_id").is_none());
+    let response: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir.join(request_end["response"].as_str().unwrap())).unwrap(),
+    ).unwrap();
+    assert_eq!(response["partial"], true);
+    assert_eq!(response["narration"]["segments"], serde_json::json!([
+        {"frame":0,"role":"assistant","source":"content","bytes":[0,7]},
+        {"frame":1,"role":"thinking","source":"reasoning","bytes":[0,5]},
+        {"frame":2,"role":"assistant","source":"content","bytes":[7,12]},
+    ]));
 }
 
 /// PG5 amendment D1′: turn-identity reservation. A

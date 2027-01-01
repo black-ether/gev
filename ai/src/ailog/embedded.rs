@@ -726,10 +726,14 @@ impl Producer {
             },
         );
     }
-    pub(super) fn finish(&self, id: u64, outcome: &str) {
+    pub(super) fn finish(&self, id: u64, outcome: &str, answer_request_id: Option<u64>) {
         self.submit("turn_end", Lifecycle, Action::Finish(id), None, |e, _| {
             e.field("turn_id", id)?;
-            e.tag("outcome", outcome)
+            e.tag("outcome", outcome)?;
+            if let Some(request_id) = answer_request_id {
+                e.field("answer_request_id", request_id)?;
+            }
+            Ok(())
         });
     }
     #[allow(clippy::too_many_arguments)]
@@ -789,7 +793,7 @@ impl Producer {
         let side = end.response.map(|(content, reasoning, partial)| {
             (
                 name.as_str(),
-                Payload::Response(content, reasoning, partial, native.map(|n| &n.payload)),
+                Payload::Response(content, reasoning, partial, native, end.narration),
             )
         });
         self.submit(
