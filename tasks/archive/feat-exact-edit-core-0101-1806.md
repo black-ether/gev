@@ -1,32 +1,44 @@
 Agent: Codex
 Start time: 2027-01-01T18:06:08.0199240+08:00
-End time:
+End time: 2027-01-01T18:29:30.9755785+08:00
 
-- Outcome:
+- Outcome: A1 implemented and verified on Windows x64 and Debian WSL x64. All 12 failures in the broader Windows run reproduced on the source baseline.
 
 ## Requirements checklist
 
-- [ ] Validate 1–32 exact replacements against one UTF-8 snapshot and preserve untouched bytes and line endings.
-- [ ] Commit through guarded same-directory replacement, with platform-specific refusals and owned staging cleanup.
-- [ ] Provide bounded diagnostics naming all failing indices and actionable closest-block evidence.
-- [ ] Verify the focused byte, validation, diagnostics, path, and replacement fixtures and compare release binary sizes.
+- [x] Validate 1–32 exact replacements against one UTF-8 snapshot and preserve untouched bytes and line endings.
+- [x] Commit through guarded same-directory replacement, with platform-specific refusals and owned staging cleanup.
+- [x] Provide bounded diagnostics naming all failing indices and actionable closest-block evidence.
+- [x] Verify the focused byte, validation, diagnostics, path, and replacement fixtures and compare release binary sizes.
 
 ## What changed
 
-- Added a private `gev-ai` core for one existing-file edit with up to 32 exact replacements, strict argument decoding, and before/after bytes for the recorder.
+- Added the private `gev-ai` exact-edit core. It strictly decodes one path and 1–32 replacement pairs and returns the exact bytes before and after a successful edit for later recording.
+- Added focused fixtures for encoding, endings, overlap, ambiguity, size, diagnostics, paths, file identity, permissions, staging failure and Windows open-target refusal.
 
 ## How
 
-- Validates against one UTF-8 snapshot, maps normalized match boundaries back to raw bytes, and splices only the validated spans.
-- Stages exclusively beside the resolved target and holds the original file identity until its binding, mode and bytes have been rechecked for a single replacement attempt. The Windows rename error path checks for a conflicting share-delete handle.
-- Gives every failing index in a 4 KiB result. The closest-block search performs bounded diagnostic-only comparisons and suggests a targeted reread when the evidence is incomplete.
+- Checks all exact matches against one UTF-8 snapshot. It uses raw byte offsets for splicing, treats a leading BOM as metadata and assigns replacement line endings by ordinal.
+- Uses an exclusive same-directory staging file, copies mode and closes the stage. It retains the original file identity while rechecking the requested path and streaming the original bytes, then closes its original handle before the single rename attempt. Windows probes for share-delete conflicts when rename returns access denied.
+- Caps the entire refusal at 4 KiB. Diagnostic-only candidate discovery has work and excerpt limits and names every failing edit index. It supplies a complete copyable block or a targeted reread instruction.
 
 ## Verification
 
-- Windows x64, Rust 1.100.0, locked CLI release baseline at `6ba0400`: `gev.exe` was 13,904,384 bytes.
-- Windows x64 focused `gev-ai` lib tests passed (14 tests), including the actual locked Windows target and symlink target fixtures.
+- Core revision `433af30`. `cargo test --locked --manifest-path ai/Cargo.toml --lib edit::tests -- --nocapture` passed on Windows x64 (14) and on Debian WSL x64 (15, native ext4 checkout). Windows exercised an actual conflicting open handle and a symlink. Linux exercised target mode, actual access denial and symlink retargeting.
+- Windows x64 broader `gev-ai` run at `1b8b3c3`, with `--all-targets --no-fail-fast`.
+  - Failed targets were `lib` (799 passed, 5 failed), `ai_native_wire` (23 passed, 2 failed) and `se1_embedded_log` (1 passed, 5 failed). All 12 individual recorder failures reproduced at `6ba0400` using the same scratch root. Baseline filters were `ailog::embedded` for `lib`, `recorder_` for `ai_native_wire` and the entire `se1_embedded_log` target. The failures were permission refusals or missing recording output.
+  - Passing targets included `ai_client` (13), `ai_host_proof` (5), `ai_real_provider` (2), `ai_session` (12), `ai_stored` (3), `c1_downgrade_gate` (1), `context_segments` (61), and `se1_collector_memory` (1).
+  - Passing shell targets included `se1_shell_collector` (8), `se1_shell_collector_native` (5), `se1_shell_context_bound` (6), `se1_shell_custody` (5), `se1_shell_events` (3), `se1_shell_file_tracking` (6), `se1_shell_foundation` (15), `se1_shell_limits` (9), `se1_shell_logger_attachment` (5), `se1_shell_native` (10), `se1_shell_parallel` (10), `se1_shell_parallel_spool` (4), `se1_shell_raw_output` (5), `se1_shell_recording` (2), `se1_shell_turn_summary` (2) and `se1_shell_windows` (2). `se2b3_windows` (5) and `se3_a_admission` (4) also passed.
+  - `se1_collector_perf` had one ignored test. `se2a1_unix`, `se2a1_unix_probes`, `se2a1_unix_reclamation`, `se2a2_unix`, `se2a3_unix`, `se2h2_unix`, `se2h3a_macos_probes`, `se2h3b_linux` and `se2h3b_macos` had zero runnable cases on Windows.
+- Windows `gev-ai` doctest command completed with zero doctests. `rustfmt --check` for the new module and `git diff --check` for the code passed.
+- Windows x64, Rust 1.100.0, `cargo build --locked --release --manifest-path cli/Cargo.toml`. `gev.exe` measured 13,904,384 bytes at `6ba0400` and 13,903,360 bytes at `433af30`, a decrease of 1,024 bytes.
+- Removed the task-owned scratch and verification worktrees. The closing commit leaves `feat/edit-exact-core` clean. The branch is local.
+- The start timestamp was captured after the initial reference read.
 
 ## Left over
+
+- The final recheck and rename leave a race with concurrent writers, as specified by the design.
+- macOS and milestone CI remain unverified. CLI integration and recording belong to later work.
 
 ## Original prompt
 Follow Flowork
