@@ -337,7 +337,7 @@ fn fragment(mut out: &mut dyn Write, s: &str, json: bool) -> Result {
 
 pub(super) enum Payload<'a> {
     Request(&'a Value, &'a [u8]),
-    Response(&'a str, &'a str, bool, Option<&'a Value>),
+    Response(&'a str, &'a str, bool, Option<&'a NativeResponseRecord>, Option<&'a Narration>),
     Wire(&'a [u8]),
 }
 
@@ -351,13 +351,27 @@ impl Payload<'_> {
                 }
                 e.json(v, 0)
             }
-            Self::Response(content, reasoning, partial, native) => {
+            Self::Response(content, reasoning, partial, native, narration) => {
                 e.raw(b"{\"content\":")?;
                 e.string(content, true)?;
+                let content_redacted = e.hits != 0;
+                let before = e.hits;
                 e.text("reasoning", reasoning)?;
+                let reasoning_redacted = e.hits != before;
                 e.field("partial", partial)?;
                 if let Some(native) = native {
-                    e.value("native", native)?;
+                    e.value("native", &native.payload)?;
+                }
+                if let Some(narration) = narration {
+                    let before = e.hits;
+                    if !narration.detail_text().is_empty() {
+                        e.text("reasoning_detail_text", narration.detail_text())?;
+                    }
+                    e.field("narration", narration.record(
+                        [content.len(), reasoning.len()],
+                        [content_redacted, reasoning_redacted, e.hits != before],
+                        native.is_some_and(NativeResponseRecord::has_calls),
+                    ))?;
                 }
                 e.raw(b"}")
             }

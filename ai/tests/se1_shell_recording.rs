@@ -142,7 +142,7 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
 }
 
 #[test]
-fn se1_shell_off_logs_keep_the_pre_se1_shape() {
+fn se1_shell_off_logs_omit_shell_fields() {
     let tmp = TempDir::new("offlog");
     let stub = start_stub(vec![reply_one("plain answer")]);
     let cfg = config(&tmp, &stub.base_url, false);
@@ -172,7 +172,9 @@ fn se1_shell_off_logs_keep_the_pre_se1_shape() {
     for ev in &evs {
         assert!(!ev["kind"].as_str().unwrap().starts_with("execution"));
     }
-    let mut keys: Vec<&str> = events_of(&evs, "turn_end")[0]
+    let turn_end = events_of(&evs, "turn_end")[0];
+    assert_eq!(turn_end["answer_request_id"], 1);
+    let mut keys: Vec<&str> = turn_end
         .as_object()
         .unwrap()
         .keys()
@@ -182,6 +184,7 @@ fn se1_shell_off_logs_keep_the_pre_se1_shape() {
     assert_eq!(
         keys,
         [
+            "answer_request_id",
             "duration_ms",
             "fetched_bytes",
             "fetched_lines",

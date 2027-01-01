@@ -4,6 +4,8 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ailog::narration::Narration;
+
 use super::config::{AiConfig, AuthMethod};
 use super::protocol::{
     decode_native_call_arguments, request_body_bytes, AiEvent, ChatMessage,
@@ -175,6 +177,39 @@ struct ReqPartial {
     reasoning: String,
     native: Option<NativeAssembly>,
     emitted: DeltaEmission,
+    record_narration: bool,
+}
+
+impl ReqPartial {
+    fn narration_cursor(&self) -> (usize, usize, usize, bool) {
+        let (details, batch) = self.native.as_ref().map_or((0, false), |native| {
+            (native.reasoning_details.len(), !native.calls.is_empty())
+        });
+        (self.reasoning.len(), self.content.len(), details, batch)
+    }
+
+    fn record_frame(&self, facts: Option<&RequestFacts>, cursor: (usize, usize, usize, bool)) {
+        let Some(facts) = facts.filter(|_| self.record_narration) else {
+            return;
+        };
+        let (reasoning, content, details, batch) = cursor;
+        let (new_details, new_batch) = self.native.as_ref().map_or((&[][..], false), |native| {
+            (&native.reasoning_details[details..], !batch && !native.calls.is_empty())
+        });
+        if reasoning != self.reasoning.len()
+            || content != self.content.len()
+            || new_batch
+            || !new_details.is_empty()
+        {
+            let mut state = facts.inner.lock().unwrap_or_else(|error| error.into_inner());
+            state.narration.frame(
+                reasoning..self.reasoning.len(),
+                content..self.content.len(),
+                new_details,
+                new_batch,
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,12 +229,15 @@ fn run_request(
     facts: Option<&RequestFacts>,
     mode: StreamMode,
 ) {
-    let outcome = run_stream(cfg, key, body, tx, cancel, facts, mode);
+    let local_facts = (trace.is_some() && facts.is_none()).then(RequestFacts::new);
+    let facts = facts.or(local_facts.as_ref());
+    let outcome = run_stream(cfg, key, body, tx, cancel, facts, mode, trace.is_some());
     if let Some(facts) = facts {
         facts.record_timing(outcome.duration_ms, outcome.ttft_ms);
     }
     if let Some(t) = trace {
         let usage = outcome.usage.as_ref().map(Usage::recording_value);
+        let narration = facts.map(RequestFacts::narration);
         t.logger.record_end(crate::ailog::BorrowedEnd {
             host_timing: false,
             turn_id: t.turn_id,
@@ -217,6 +255,7 @@ fn run_request(
             usage: usage.as_deref(),
             error: outcome.error.as_deref(),
             native: (mode == StreamMode::Advertised).then_some(outcome.completed.as_deref()),
+            narration: narration.as_ref(),
             response: Some((
                 &outcome.content,
                 &outcome.reasoning,
@@ -258,6 +297,7 @@ struct RequestFactsInner {
     status: Option<u16>,
     usage: Option<Usage>,
     timing: Option<(u64, Option<u64>)>,
+    narration: Narration,
 }
 
 impl RequestFacts {
@@ -267,6 +307,14 @@ impl RequestFacts {
 
     pub fn status(&self) -> Option<u16> {
         self.inner.lock().ok().and_then(|f| f.status)
+    }
+
+    pub(crate) fn narration(&self) -> Narration {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .narration
+            .clone()
     }
 
     pub fn usage(&self) -> Option<serde_json::Value> {
@@ -889,7 +937,7 @@ fn process_sse_line(
         partial.usage = Some(usage);
     }
     if mode == StreamMode::Advertised {
-        return process_native_chunk(&v, partial, tx, started);
+        return process_native_chunk(&v, partial, tx, started, facts);
     }
     if v.get("function_call").is_some_and(|v| !v.is_null())
         || v.get("choices").and_then(serde_json::Value::as_array).is_some_and(|choices| {
@@ -910,11 +958,24 @@ fn process_sse_line(
     }
     let Some(delta) = v
         .pointer("/choices/0/delta")
-        .cloned()
         .filter(|d| !d.is_null())
     else {
         return LineFlow::Continue;
     };
+    let cursor = partial.narration_cursor();
+    let result = process_classic_delta(delta, partial, started);
+    partial.record_frame(facts, cursor);
+    match result {
+        Ok(()) => emit_deltas(partial, tx),
+        Err(error) => LineFlow::Failed(failed_from_partial(started, partial, error.into())),
+    }
+}
+
+fn process_classic_delta(
+    delta: &serde_json::Value,
+    partial: &mut ReqPartial,
+    started: std::time::Instant,
+) -> Result<(), &'static str> {
     if let Some(r) = delta
         .get("reasoning")
         .or_else(|| delta.get("reasoning_content"))
@@ -925,9 +986,13 @@ fn process_sse_line(
             partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
         }
         if partial.reasoning.len().saturating_add(r.len()) > MAX_NATIVE_REASONING_BYTES {
-            return LineFlow::Failed(failed_from_partial(started, partial, "reasoning exceeds the size bound".into()));
+            return Err("reasoning exceeds the size bound");
         }
         partial.reasoning.push_str(r);
+    }
+    if let (Some(native), Some(details)) = (partial.native.as_mut(), delta.get("reasoning_details")) {
+        // Tool-free transport has always tolerated unknown provider fields.
+        let _ = native.push_reasoning_details(details);
     }
     if let Some(c) = delta
         .get("content")
@@ -938,11 +1003,11 @@ fn process_sse_line(
             partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
         }
         if partial.content.len().saturating_add(c.len()) > MAX_NATIVE_TEXT_BYTES {
-            return LineFlow::Failed(failed_from_partial(started, partial, "response text exceeds the size bound".into()));
+            return Err("response text exceeds the size bound");
         }
         partial.content.push_str(c);
     }
-    emit_deltas(partial, tx)
+    Ok(())
 }
 
 fn emit_deltas(partial: &mut ReqPartial, tx: &Sender<AiEvent>) -> LineFlow {
@@ -958,6 +1023,7 @@ fn process_native_chunk(
     partial: &mut ReqPartial,
     tx: &Sender<AiEvent>,
     started: std::time::Instant,
+    facts: Option<&RequestFacts>,
 ) -> LineFlow {
     if v.get("function_call").filter(|v| !v.is_null()).is_some() {
         return LineFlow::Failed(failed_from_partial(
@@ -1069,6 +1135,7 @@ fn process_native_chunk(
             }
         }
     }
+    let cursor = partial.narration_cursor();
     let result = {
         let ReqPartial {
             content,
@@ -1080,6 +1147,7 @@ fn process_native_chunk(
         let native = native.as_mut().expect("native assembly state");
         process_native_delta(delta, native, content, reasoning, ttft_ms, started)
     };
+    partial.record_frame(facts, cursor);
     match result {
         Err(error) => LineFlow::Failed(failed_from_partial(started, partial, error)),
         Ok(()) => emit_deltas(partial, tx),
@@ -1206,6 +1274,7 @@ fn process_native_delta(
         "reasoning_details", "tool_calls", "function_call"], &mut native.extras, &mut native.extras_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream(
     cfg: &AiConfig,
     key: Option<&str>,
@@ -1214,6 +1283,7 @@ fn run_stream(
     cancel: &AtomicBool,
     facts: Option<&RequestFacts>,
     mode: StreamMode,
+    record_narration: bool,
 ) -> ReqOutcome {
     let started = std::time::Instant::now();
     // Preset cancellation dispatches nothing (E1:
@@ -1248,7 +1318,7 @@ fn run_stream(
         }
     };
     runtime.block_on(run_stream_async(
-        cfg, key, body, tx, cancel, facts, mode, started,
+        cfg, key, body, tx, cancel, facts, mode, started, record_narration,
     ))
 }
 
@@ -1262,6 +1332,7 @@ async fn run_stream_async(
     facts: Option<&RequestFacts>,
     mode: StreamMode,
     started: std::time::Instant,
+    record_narration: bool,
 ) -> ReqOutcome {
     // Client per request, pooling disabled: no idle
     // socket outlives the request, so resource
@@ -1314,8 +1385,9 @@ async fn run_stream_async(
         usage: None,
         content: String::new(),
         reasoning: String::new(),
-        native: (mode == StreamMode::Advertised).then(NativeAssembly::default),
+        native: (mode == StreamMode::Advertised || record_narration).then(NativeAssembly::default),
         emitted: DeltaEmission::default(),
+        record_narration,
     };
     if !(200..300).contains(&status) {
         let text = if resp.content_length().is_some_and(|len| len > MAX_NATIVE_ERROR_BODY_BYTES as u64) {

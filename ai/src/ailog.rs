@@ -45,6 +45,7 @@
 //! fail a request, the panel, or the process.
 
 mod embedded;
+pub(crate) mod narration;
 mod shutdown;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -63,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::usage::UsageSums;
+use narration::Narration;
 
 // -----------------------------------------------------
 // Registered secrets and redaction
@@ -665,6 +667,10 @@ struct NativeResponseRecord {
 }
 
 impl NativeResponseRecord {
+    fn has_calls(&self) -> bool {
+        self.calls.as_array().is_some_and(|calls| !calls.is_empty())
+    }
+
     fn new(response: Option<&crate::client::CompletedResponse>) -> Self {
         let finish_reason = response.and_then(|r| r.finish_reason.clone());
         let mut payload_calls = Vec::new();
@@ -700,6 +706,7 @@ pub(crate) struct BorrowedEnd<'a> {
     pub usage: Option<&'a serde_json::Value>,
     pub error: Option<&'a str>,
     pub response: Option<(&'a str, &'a str, bool)>,
+    pub narration: Option<&'a Narration>,
     /// An advertised-tool request, with a completion only if the batch validated.
     pub native: Option<Option<&'a crate::client::CompletedResponse>>,
 }
@@ -793,7 +800,7 @@ impl AiLogger {
                     reasoning: reasoning.into(),
                     partial,
                 }),
-        }, native.as_ref())
+        }, native.as_ref(), end.narration)
     }
 
     pub(crate) fn configured_turn(
@@ -1079,14 +1086,23 @@ impl AiLogger {
                 redacted: true,
             };
         };
-        let redacted = redactions > 0;
+        Self::write_payload_bytes(inner, dir, name, &scrubbed, redactions > 0)
+    }
+
+    fn write_payload_bytes(
+        inner: &mut Inner,
+        dir: &Path,
+        name: &str,
+        scrubbed: &[u8],
+        redacted: bool,
+    ) -> PayloadWrite {
         // SE2-B1: payload sidecars are created owner-only
         // (0600 on Unix, creation-time mode).
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         let write_result = crate::temp::private_file_mode(&mut options)
             .open(dir.join("payloads").join(name))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, &scrubbed));
+            .and_then(|mut f| std::io::Write::write_all(&mut f, scrubbed));
         match write_result {
             Ok(()) => PayloadWrite {
                 written: true,
@@ -1365,6 +1381,7 @@ impl AiLogger {
                 usage: end.usage.as_ref(),
                 error: end.error.as_deref(),
                 native: None,
+                narration: None,
                 response: end.response.as_ref().map(|v| {
                     (
                         v.content.as_str(),
@@ -1374,10 +1391,15 @@ impl AiLogger {
                 }),
             }, None);
         }
-        self.request_end_linked(end, None)
+        self.request_end_linked(end, None, None)
     }
 
-    fn request_end_linked(&self, end: RequestEnd, native: Option<&NativeResponseRecord>) -> bool {
+    fn request_end_linked(
+        &self,
+        end: RequestEnd,
+        native: Option<&NativeResponseRecord>,
+        narration: Option<&Narration>,
+    ) -> bool {
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_requests.insert((end.turn_id, end.request_id)) {
             return false;
@@ -1394,12 +1416,33 @@ impl AiLogger {
             if let Some(native) = native {
                 body["native"] = native.payload.clone();
             }
-            let body = body.to_string();
-            let written = Self::write_payload(
+            let secrets = inner.secrets.snapshot();
+            if let Some(narration) = narration.filter(|narration| !narration.detail_text().is_empty()) {
+                body["reasoning_detail_text"] = narration.detail_text().into();
+            }
+            let redactions = scrub_json_values(&mut body, &secrets);
+            if let Some(narration) = narration {
+                let changed = |key: &str, original: &str| {
+                    body[key].as_str().is_some_and(|text| text != original)
+                };
+                let order = narration.record(
+                    [resp.content.len(), resp.reasoning.len()],
+                    [
+                        changed("content", &resp.content),
+                        changed("reasoning", &resp.reasoning),
+                        changed("reasoning_detail_text", narration.detail_text()),
+                    ],
+                    native.is_some_and(|native| native.has_calls()),
+                );
+                body["narration"] =
+                    serde_json::to_value(order).expect("narration consists of JSON primitives");
+            }
+            let written = Self::write_payload_bytes(
                 &mut inner,
                 &self.dir,
                 &name,
-                body.as_bytes(),
+                body.to_string().as_bytes(),
+                redactions > 0,
             );
             if written.written {
                 response_ref = format!("payloads/{name}").into();
@@ -1629,8 +1672,16 @@ impl AiLogger {
     /// turn's aggregates, summed from the request
     /// records this logger has seen.
     pub fn turn_end(&self, turn_id: u64, outcome: &str) {
+        self.finish_turn(turn_id, outcome, None);
+    }
+
+    pub(crate) fn turn_answered(&self, turn_id: u64, answer_request_id: u64) {
+        self.finish_turn(turn_id, "answered", Some(answer_request_id));
+    }
+
+    fn finish_turn(&self, turn_id: u64, outcome: &str, answer_request_id: Option<u64>) {
         if let Storage::Embedded(p) = &self.storage {
-            return p.finish(turn_id, outcome);
+            return p.finish(turn_id, outcome, answer_request_id);
         }
         let mut inner = self.synchronous().lock().unwrap();
         let agg = inner.turns.remove(&turn_id).unwrap_or_default();
@@ -1660,9 +1711,9 @@ impl AiLogger {
             "fetched_lines": agg.fetched_lines,
             "fetched_bytes": agg.fetched_bytes,
         });
-        // Additive shell aggregates: omitted entirely when the
-        // turn had no shell activity, keeping shell-off logs
-        // byte-identical to pre-SE1 output.
+        if let Some(request_id) = answer_request_id {
+            fields["answer_request_id"] = request_id.into();
+        }
         if agg.shell_attempts > 0 || agg.shell_executions > 0 || agg.shell_duration_ms > 0 {
             fields["shell_attempts"] = agg.shell_attempts.into();
             fields["shell_executions"] = agg.shell_executions.into();

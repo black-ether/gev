@@ -2438,6 +2438,7 @@ impl Session {
     /// message of a live request, never a previous shell observation just
     /// because an already-ended turn received another cancellation.
     pub fn cancel(&mut self) -> CancelReport {
+        let facts = self.log.as_ref().and(self.request_facts.clone());
         let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
         if in_flight {
             self.segments.fail_dispatch();
@@ -2459,6 +2460,7 @@ impl Session {
             let usage = self.last_request.as_ref()
                 .and_then(|r| r.usage.as_ref())
                 .map(Usage::recording_value);
+            let narration = facts.as_ref().map(RequestFacts::narration);
             log.record_end(ailog::BorrowedEnd {
                 host_timing: true,
                 turn_id: tid,
@@ -2470,6 +2472,7 @@ impl Session {
                 usage: usage.as_deref(),
                 error: None,
                 native: self.advertised_tools.any().then_some(None),
+                narration: narration.as_ref(),
                 response: Some((&self.cur_answer, &self.cur_reasoning, true)),
             });
         }
@@ -3411,7 +3414,11 @@ impl Session {
         self.cur_answer.clear();
         self.cur_reasoning.clear();
         if let (Some(log), Some(tid)) = (&self.log, self.log_turn.take()) {
-            log.turn_end(tid, if self.log_turn_error { "error" } else { "answered" });
+            if self.log_turn_error {
+                log.turn_end(tid, "error");
+            } else {
+                log.turn_answered(tid, self.turn_request_seq);
+            }
         }
         self.log_turn_error = false;
         self.reset_turn_summary();
