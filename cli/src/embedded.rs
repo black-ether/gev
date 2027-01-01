@@ -92,6 +92,7 @@ pub(crate) fn run_one_shot(
             ask.config.reasoning_lines,
             ask.config.reasoning_keep,
             ask.config.turn_summary,
+            ask.config.edit_diff,
             ask.config.context_management.is_enabled(),
             ask.config.collapse_trigger_percent,
         );
@@ -373,6 +374,7 @@ impl EmbeddedOwner {
             config.context_window,
         );
         plain.set_turn_summary(config.turn_summary);
+        plain.set_edit_diff(config.edit_diff);
         let sfx_on = config.sfx;
         let driver = match session {
             Some(session) => Driver::new_embedded_with_session(
@@ -666,6 +668,7 @@ pub(crate) struct ShellChat {
     reasoning_lines: u64,
     reasoning_keep: bool,
     turn_summary: bool,
+    edit_diff: gev_ai::client::EditDiff,
     context_management: bool,
     collapse_trigger_percent: u64,
     next_turn: u64,
@@ -695,6 +698,7 @@ impl ShellChat {
         let reasoning_lines = config.reasoning_lines;
         let reasoning_keep = config.reasoning_keep;
         let turn_summary = config.turn_summary;
+        let edit_diff = config.edit_diff;
         let context_management = config.context_management.is_enabled();
         let collapse_trigger_percent = config.collapse_trigger_percent;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
@@ -724,6 +728,7 @@ impl ShellChat {
             reasoning_lines,
             reasoning_keep,
             turn_summary,
+            edit_diff,
             context_management,
             collapse_trigger_percent,
             next_turn,
@@ -766,6 +771,7 @@ impl ShellChat {
                 self.reasoning_lines,
                 self.reasoning_keep,
                 self.turn_summary,
+                self.edit_diff,
                 self.context_management,
                 self.collapse_trigger_percent,
             );

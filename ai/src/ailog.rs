@@ -172,6 +172,20 @@ pub fn redact_with(secrets: &[String], text: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Prepare direct-edit diff text for live display using the same
+/// registered-secret scrubbing and 1 MiB ceiling as recording. Any
+/// redaction withholds the whole diff; no raw content is returned.
+pub(crate) fn scrub_diff_preview(
+    secrets: &SecretSet,
+    diff: Option<&str>,
+) -> Result<String, &'static str> {
+    let (bytes, redactions) = embedded::scrub_diff(secrets, diff)?;
+    if redactions > 0 {
+        return Err("redacted");
+    }
+    String::from_utf8(bytes).map_err(|_| "unsafe_to_scrub")
+}
+
 /// Scrub string values inside a JSON value tree before
 /// serialization. Field names, identifiers, numbers and
 /// booleans are never touched, so scrubbing cannot corrupt

@@ -157,6 +157,7 @@ pub(crate) fn run_plain_loop(
         cfg.context_window,
     );
     plain_display.set_turn_summary(cfg.turn_summary);
+    plain_display.set_edit_diff(cfg.edit_diff);
     let display = std::rc::Rc::new(std::cell::RefCell::new(plain_display));
     let quiet_display = std::rc::Rc::new(std::cell::RefCell::new(
         crate::embedded::live::QuietDisplay::default(),

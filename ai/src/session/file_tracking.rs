@@ -35,6 +35,22 @@ pub enum FileChangeSource {
     DirectEdit,
 }
 
+/// Direct-edit unified diff evidence prepared for the live display.
+/// Available text has already been scrubbed against the session's
+/// registered secrets; omitted variants never carry raw content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectEditDiff {
+    /// Scrubbed unified diff text (with `---`/`+++` headers and hunks).
+    Available(String),
+    /// Secret scrubbing matched content, so the whole diff is withheld.
+    Redacted,
+    /// The A3 evidence or scrubbed text exceeded the 1 MiB diff ceiling.
+    OmittedSize,
+    /// The diff cannot be scrubbed safely (for example line-spanning secrets).
+    UnsafeToScrub,
+}
+
 /// One file's change across a batch, as plain data.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileChange {

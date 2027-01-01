@@ -430,6 +430,7 @@ fn print_resume_header(session: &Session, entry: &SessionEntry, prepared: &Prepa
     if let Some(summary) = session.last_turn_summary().cloned() {
         let mut display = PlainDisplay::new(&provider, &model, prepared.config.context_window);
         display.set_turn_summary(prepared.config.turn_summary);
+        display.set_edit_diff(prepared.config.edit_diff);
         for line in display.observe_outcome(&Outcome::TurnSummary(summary)) {
             eprintln!("{line}");
         }

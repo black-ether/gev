@@ -348,6 +348,7 @@ pub(super) fn run_turn(
         cfg.context_window,
     );
     plain_display.set_turn_summary(cfg.turn_summary);
+    plain_display.set_edit_diff(cfg.edit_diff);
     let display = std::rc::Rc::new(std::cell::RefCell::new(plain_display));
     let emit_display = display.clone();
     let capture_display = display;

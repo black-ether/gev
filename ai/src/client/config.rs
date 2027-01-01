@@ -414,6 +414,47 @@ impl IntelligentToolResultTrim {
 pub const DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM: IntelligentToolResultTrim =
     IntelligentToolResultTrim::On;
 
+/// Direct-edit inline diff display selected by a profile's `edit_diff`
+/// setting. `Off` keeps only the existing Direct edit file row; `Summary`
+/// adds unified hunk headers; `Full` adds bounded unified diff hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditDiff {
+    /// Show the existing Direct edit row only.
+    Off,
+    /// Show the row plus hunk headers.
+    #[default]
+    Summary,
+    /// Show the row plus bounded inline unified diff hunks.
+    Full,
+}
+
+impl EditDiff {
+    /// Parse the strict profile spelling: `"off"`, `"summary"` or `"full"`.
+    /// Every error names `edit_diff`.
+    pub fn parse(value: &str) -> Result<EditDiff, String> {
+        match value {
+            "off" => Ok(EditDiff::Off),
+            "summary" => Ok(EditDiff::Summary),
+            "full" => Ok(EditDiff::Full),
+            other => Err(format!(
+                "'edit_diff' value '{other}' is not recognized — use \"off\", \"summary\" or \"full\""
+            )),
+        }
+    }
+
+    /// The profile spelling for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EditDiff::Off => "off",
+            EditDiff::Summary => "summary",
+            EditDiff::Full => "full",
+        }
+    }
+}
+
+/// The default direct-edit diff display mode (hunk-header summary).
+pub const DEFAULT_EDIT_DIFF: EditDiff = EditDiff::Summary;
+
 /// The default byte threshold at which a tool result becomes eligible for
 /// model-directed trimming.
 pub const DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES: usize = 8192;
@@ -598,6 +639,9 @@ pub struct AiConfig {
     pub schedule_tool: bool,
     /// Effective profile switch. Native edits also require explicit host permission.
     pub edit_tool: bool,
+    /// Profile direct-edit inline diff display mode (`off` | `summary` | `full`,
+    /// default `summary`).
+    pub edit_diff: EditDiff,
     /// Profile markdown rendering default (`markdown = "on"|"off"`, default on).
     pub markdown: bool,
     /// Profile quiet output default (`quiet = "on"|"off"`, default off).
@@ -709,6 +753,7 @@ impl Default for AiConfig {
             recording: DEFAULT_RECORDING,
             schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
             edit_tool: true,
+            edit_diff: DEFAULT_EDIT_DIFF,
             markdown: DEFAULT_MARKDOWN,
             quiet: DEFAULT_QUIET,
             config_path: None,
@@ -1676,6 +1721,7 @@ pub fn config_for(
         recording: DEFAULT_RECORDING,
         schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
         edit_tool: true,
+        edit_diff: DEFAULT_EDIT_DIFF,
         markdown: DEFAULT_MARKDOWN,
         quiet: DEFAULT_QUIET,
         config_path: None,

@@ -8,7 +8,9 @@ mod file_tracking;
 pub mod segments;
 pub mod state;
 pub mod tool_trims;
-pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind, FileChangeSource};
+pub use file_tracking::{
+    DirectEditDiff, FileChange, FileChangeClassification, FileChangeKind, FileChangeSource,
+};
 pub use crate::usage::UsageSums;
 mod observation;
 pub use observation::*;
@@ -372,6 +374,10 @@ pub enum Outcome {
         turn_id: u64,
         request_id: u64,
         files: Vec<FileChange>,
+        /// A3 direct-edit diff evidence for inline display; absent for
+        /// shell-observed worktree changes. Never carries unscrubbed content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_diff: Option<DirectEditDiff>,
     },
     /// A segment checkpoint closed: its global round range and model text
     /// (`None` for a mechanical close).

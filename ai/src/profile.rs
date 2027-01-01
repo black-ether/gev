@@ -50,7 +50,8 @@ use std::path::{Path, PathBuf};
 use crate::aistate::AiSlice;
 use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
-    IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+    EditDiff, IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+    DEFAULT_EDIT_DIFF,
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
     DEFAULT_REASONING_KEEP, DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
     DEFAULT_TURN_SUMMARY,
@@ -155,6 +156,9 @@ pub struct Profile {
     pub schedule_tool: Option<bool>,
     /// Permit native exact edits on supporting hosts. Omitted means on.
     pub edit_tool: Option<bool>,
+    /// Inline direct-edit diff display: `"off"`, `"summary"` (default),
+    /// or `"full"`.
+    pub edit_diff: Option<EditDiff>,
     /// Model sampling temperature (0.0..=2.0); omitted means the request
     /// carries no temperature field.
     pub temperature: Option<f64>,
@@ -715,6 +719,17 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
                 .ok_or_else(|| malformed("'edit_tool' must be a boolean".into()))
         })
         .transpose()?;
+    let edit_diff = match table.get("edit_diff") {
+        None => None,
+        Some(value) => {
+            let raw = value.as_str().ok_or_else(|| {
+                malformed(
+                    "'edit_diff' must be a string: \"off\", \"summary\" or \"full\"".to_string(),
+                )
+            })?;
+            Some(EditDiff::parse(raw).map_err(|reason| malformed(reason))?)
+        }
+    };
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
     let temperature = match table.get("temperature") {
@@ -910,6 +925,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         recording,
         schedule_tool,
         edit_tool,
+        edit_diff,
         temperature,
         markdown,
         quiet,
@@ -1481,6 +1497,12 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             profile.edit_tool.unwrap_or(true)
         ));
     }
+    if explicit || profile.edit_diff.is_some() {
+        text.push_str(&format!(
+            "edit_diff = \"{}\"\n",
+            profile.edit_diff.unwrap_or(DEFAULT_EDIT_DIFF).as_str()
+        ));
+    }
     if profile.temperature.is_some() {
         text.push_str(&format!(
             "temperature = {}\n",
@@ -1747,6 +1769,8 @@ pub struct ProfileChanges {
     pub schedule_tool: Option<Option<bool>>,
     /// Set or reset the native exact editing switch.
     pub edit_tool: Option<Option<bool>>,
+    /// Set or reset the direct-edit inline diff display mode.
+    pub edit_diff: Option<Option<EditDiff>>,
     /// `Some(Some(n))` sets sampling temperature (0..=2);
     /// `Some(None)` clears it (the request omits temperature).
     pub temperature: Option<Option<f64>>,
@@ -2021,6 +2045,13 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     }
     if let Some(edit) = &changes.edit_tool {
         set_scalar_span(&mut out, "edit_tool", edit.map(|on| on.to_string()));
+    }
+    if let Some(mode) = &changes.edit_diff {
+        set_scalar_span(
+            &mut out,
+            "edit_diff",
+            mode.as_ref().map(|mode| basic(mode.as_str())),
+        );
     }
     if let Some(execute) = &changes.textual_tool_calls {
         set_scalar_span(
@@ -3368,6 +3399,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
         .schedule_tool
         .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL);
     cfg.edit_tool = profile.edit_tool.unwrap_or(true);
+    cfg.edit_diff = profile.edit_diff.unwrap_or(DEFAULT_EDIT_DIFF);
     cfg.temperature = profile.temperature;
     cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
     cfg.quiet = profile.quiet.unwrap_or(DEFAULT_QUIET);

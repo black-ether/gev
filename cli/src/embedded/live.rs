@@ -12,12 +12,13 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use gev_ai::client::Usage;
+use gev_ai::client::{EditDiff, Usage};
 use gev_ai::display::reasoning_paragraphs;
 use unicode_width::UnicodeWidthChar;
 use gev_ai::exec::ExecutionId;
 use gev_ai::session::{
-    FileChange, FileChangeClassification, FileChangeSource, Outcome, Session, TurnSummary, UsageSums,
+    DirectEditDiff, FileChange, FileChangeClassification, FileChangeSource, Outcome, Session,
+    TurnSummary, UsageSums,
 };
 
 const RESET: &str = "\x1b[0m";
@@ -32,6 +33,7 @@ const TICK: Duration = Duration::from_millis(100);
 const FALLBACK_WIDTH: usize = 80;
 const SUMMARY_HEADER: &str = "TURN SUMMARY";
 const SUMMARY_FILE_LIMIT: usize = 10;
+const EDIT_DIFF_LINE_LIMIT: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Style {
@@ -229,6 +231,94 @@ fn file_rows(files: &[FileChange], style: Style) -> Vec<String> {
     lines
 }
 
+fn direct_diff_rows(
+    direct_diff: Option<&DirectEditDiff>,
+    mode: EditDiff,
+    style: Style,
+) -> Vec<String> {
+    if mode == EditDiff::Off {
+        return Vec::new();
+    }
+    let Some(direct_diff) = direct_diff else {
+        return Vec::new();
+    };
+    let diff = match direct_diff {
+        DirectEditDiff::Available(diff) => diff,
+        DirectEditDiff::Redacted => {
+            return vec![direct_diff_omission_row("secret content redacted", style)]
+        }
+        DirectEditDiff::OmittedSize => {
+            return vec![direct_diff_omission_row("exceeds 1 MiB cap", style)]
+        }
+        DirectEditDiff::UnsafeToScrub => {
+            return vec![direct_diff_omission_row("cannot scrub secrets safely", style)]
+        }
+    };
+    let body_lines: Vec<&str> = diff
+        .lines()
+        .filter(|line| !line.starts_with("--- ") && !line.starts_with("+++ "))
+        .collect();
+    match mode {
+        EditDiff::Off => Vec::new(),
+        EditDiff::Summary => body_lines
+            .into_iter()
+            .filter(|line| line.starts_with("@@"))
+            .take(EDIT_DIFF_LINE_LIMIT)
+            .map(|line| hunk_header_row(line, style))
+            .collect(),
+        EditDiff::Full => {
+            let total = body_lines.len();
+            let mut rows: Vec<String> = body_lines
+                .into_iter()
+                .take(EDIT_DIFF_LINE_LIMIT)
+                .map(|line| unified_diff_row(line, style))
+                .collect();
+            if total > EDIT_DIFF_LINE_LIMIT {
+                let remaining = total - EDIT_DIFF_LINE_LIMIT;
+                rows.push(paint(
+                    style,
+                    format!(
+                        "  … diff truncated · {} more {}",
+                        remaining,
+                        if remaining == 1 { "line" } else { "lines" }
+                    ),
+                ));
+            }
+            rows
+        }
+    }
+}
+
+fn direct_diff_omission_row(reason: &str, style: Style) -> String {
+    let mut line = LineBuilder::new(style, GRAY);
+    line.push("  ");
+    line.colored(YELLOW, &format!("diff omitted · {reason}"));
+    line.finish()
+}
+
+fn hunk_header_row(line: &str, style: Style) -> String {
+    let mut row = LineBuilder::new(style, GRAY);
+    row.push("  ");
+    row.colored(&format!("{BOLD}{WHITE}"), line);
+    row.finish()
+}
+
+fn unified_diff_row(line: &str, style: Style) -> String {
+    if line.starts_with("@@") {
+        return hunk_header_row(line, style);
+    }
+    let mut row = LineBuilder::new(style, GRAY);
+    row.push("  ");
+    if line.starts_with('+') {
+        row.colored(&format!("{BOLD}{GREEN}"), line);
+    } else if line.starts_with('-') {
+        row.colored(&format!("{BOLD}{RED}"), line);
+    } else {
+        row.push(line);
+    }
+    row.finish()
+}
+
 fn compact_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -267,6 +357,7 @@ struct TurnDisplay {
     context_management: bool,
     collapse_trigger_percent: u64,
     turn_summary: bool,
+    edit_diff: EditDiff,
     log_path: Option<PathBuf>,
     files: TurnFiles,
     direct_edits: TurnFiles,
@@ -281,6 +372,7 @@ impl TurnDisplay {
             context_management: true,
             collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             turn_summary: true,
+            edit_diff: EditDiff::default(),
             log_path: None,
             files: TurnFiles::default(),
             direct_edits: TurnFiles::default(),
@@ -294,6 +386,10 @@ impl TurnDisplay {
 
     fn set_turn_summary(&mut self, turn_summary: bool) {
         self.turn_summary = turn_summary;
+    }
+
+    fn set_edit_diff(&mut self, edit_diff: EditDiff) {
+        self.edit_diff = edit_diff;
     }
 
     fn reset(&mut self, provider: &str, model: &str, context_window: Option<u64>) {
@@ -321,7 +417,13 @@ impl TurnDisplay {
             .map(|log| log.session_dir().join("events.jsonl"));
     }
 
-    fn file_rows(&mut self, source: FileChangeSource, files: &[FileChange], style: Style) -> Vec<String> {
+    fn file_rows(
+        &mut self,
+        source: FileChangeSource,
+        files: &[FileChange],
+        direct_diff: Option<&DirectEditDiff>,
+        style: Style,
+    ) -> Vec<String> {
         match source {
             FileChangeSource::ObservedWorktree => {
                 self.files.accumulate(files);
@@ -331,6 +433,7 @@ impl TurnDisplay {
                 self.direct_edits.accumulate(files);
                 let mut rows = vec![paint(style, "Direct edit".into())];
                 rows.extend(file_rows(files, style));
+                rows.extend(direct_diff_rows(direct_diff, self.edit_diff, style));
                 rows
             }
         }
@@ -518,9 +621,18 @@ impl PlainDisplay {
         self.display.set_turn_summary(turn_summary);
     }
 
+    pub(crate) fn set_edit_diff(&mut self, edit_diff: EditDiff) {
+        self.display.set_edit_diff(edit_diff);
+    }
+
     pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) -> Vec<String> {
         match outcome {
-            Outcome::FileChanges { source, files, .. } => self.display.file_rows(*source, files, Style::Plain),
+            Outcome::FileChanges {
+                source,
+                files,
+                direct_diff,
+                ..
+            } => self.display.file_rows(*source, files, direct_diff.as_ref(), Style::Plain),
             Outcome::Checkpoint {
                 first_round,
                 last_round,
@@ -649,6 +761,8 @@ pub(crate) struct LiveRenderer {
     reasoning_keep: bool,
     /// Show the turn summary block (profile `turn_summary`).
     turn_summary: bool,
+    /// Inline direct-edit diff mode (profile `edit_diff`).
+    edit_diff: EditDiff,
     /// Reasoning text streamed so far this round.
     reasoning: String,
     /// Output tokens summed across this turn's rounds; the stats
@@ -674,6 +788,7 @@ impl LiveRenderer {
             reasoning_lines: 0,
             reasoning_keep: false,
             turn_summary: true,
+            edit_diff: EditDiff::default(),
             reasoning: String::new(),
             accumulated_completion: None,
             context_window: None,
@@ -700,6 +815,11 @@ impl LiveRenderer {
     pub(crate) fn set_turn_summary(&mut self, turn_summary: bool) {
         self.turn_summary = turn_summary;
         self.display.set_turn_summary(turn_summary);
+    }
+
+    pub(crate) fn set_edit_diff(&mut self, edit_diff: EditDiff) {
+        self.edit_diff = edit_diff;
+        self.display.set_edit_diff(edit_diff);
     }
 
     pub(crate) fn set_context_policy(
@@ -813,9 +933,16 @@ impl LiveRenderer {
                     };
                 }
             }
-            Outcome::FileChanges { source, files, .. } => {
+            Outcome::FileChanges {
+                source,
+                files,
+                direct_diff,
+                ..
+            } => {
                 self.commit_executions(now);
-                let rows = self.display.file_rows(*source, files, Style::Ansi);
+                let rows = self
+                    .display
+                    .file_rows(*source, files, direct_diff.as_ref(), Style::Ansi);
                 self.committed.extend(rows);
             }
             Outcome::Checkpoint {
@@ -1501,7 +1628,9 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn start() -> Option<Self> {
         use std::io::IsTerminal;
-        if !std::io::stderr().is_terminal() {
+        if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+            || !std::io::stderr().is_terminal()
+        {
             return None;
         }
         let vt = enable_vt()?;
@@ -1558,6 +1687,7 @@ impl Live {
         reasoning_lines: u64,
         reasoning_keep: bool,
         turn_summary: bool,
+        edit_diff: EditDiff,
         context_management: bool,
         collapse_trigger_percent: u64,
     ) {
@@ -1566,6 +1696,7 @@ impl Live {
         shared.renderer.set_reasoning_lines(reasoning_lines);
         shared.renderer.set_reasoning_keep(reasoning_keep);
         shared.renderer.set_turn_summary(turn_summary);
+        shared.renderer.set_edit_diff(edit_diff);
         shared
             .renderer
             .set_context_policy(context_management, collapse_trigger_percent);
@@ -2315,6 +2446,7 @@ mod tests {
             context_management: true,
             collapse_trigger_percent: 50,
             turn_summary: true,
+            edit_diff: EditDiff::default(),
             log_path: Some(PathBuf::from(
                 r"C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
             )),
@@ -2439,6 +2571,121 @@ mod tests {
         );
     }
 
+    fn direct_edit_outcome(diff: DirectEditDiff) -> Outcome {
+        Outcome::FileChanges {
+            source: FileChangeSource::DirectEdit,
+            shell_segment_ordinal: None,
+            batch_id: 7,
+            turn_id: 1,
+            request_id: 2,
+            files: vec![file(
+                "src/lib.rs",
+                FileChangeClassification::Modified,
+                2,
+                1,
+                false,
+            )],
+            direct_diff: Some(diff),
+        }
+    }
+
+    fn sample_diff() -> String {
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n".to_string()
+    }
+
+    #[test]
+    fn direct_edit_diff_full_renders_scrubbed_hunks_with_colour_and_plain_fallback() {
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        display.set_edit_diff(EditDiff::Full);
+        let compact = display.observe_outcome(&direct_edit_outcome(DirectEditDiff::Available(
+            sample_diff(),
+        )));
+        assert_eq!(
+            compact,
+            vec![
+                "Direct edit",
+                "  modified src/lib.rs · +2 −1",
+                "  @@ -1,3 +1,4 @@",
+                "   fn main() {",
+                "  -    old();",
+                "  +    new();",
+                "  +    more();",
+                "   }",
+            ]
+        );
+        assert!(compact.iter().all(|line| !line.contains('\x1b')));
+
+        let mut renderer = LiveRenderer::new();
+        renderer.set_edit_diff(EditDiff::Full);
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(
+            &direct_edit_outcome(DirectEditDiff::Available(sample_diff())),
+            start,
+        );
+        let rendered = renderer.frame(start, None).committed;
+        let diff: Vec<String> = rendered
+            .iter()
+            .filter(|line| {
+                line.contains("@@") || line.contains("old();") || line.contains("new();")
+            })
+            .cloned()
+            .collect();
+        assert!(diff[0].contains(&format!("{BOLD}{WHITE}@@ -1,3 +1,4 @@")));
+        assert!(diff[1].contains(&format!("{BOLD}{RED}-    old();")));
+        assert!(diff[2].contains(&format!("{BOLD}{GREEN}+    new();")));
+        let start_index = rendered
+            .iter()
+            .position(|line| strip_ansi(line) == "Direct edit")
+            .unwrap();
+        let stripped: Vec<String> = rendered[start_index..]
+            .iter()
+            .map(|line| strip_ansi(line))
+            .collect();
+        assert_eq!(stripped, compact);
+    }
+
+    #[test]
+    fn direct_edit_diff_off_renders_the_existing_row_only() {
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        display.set_edit_diff(EditDiff::Off);
+        let rows = display.observe_outcome(&direct_edit_outcome(DirectEditDiff::Available(
+            sample_diff(),
+        )));
+        assert_eq!(
+            rows,
+            vec!["Direct edit", "  modified src/lib.rs · +2 −1"]
+        );
+    }
+
+    #[test]
+    fn direct_edit_diff_omitted_or_redacted_shows_reason_without_content() {
+        for (diff, reason) in [
+            (DirectEditDiff::OmittedSize, "diff omitted · exceeds 1 MiB cap"),
+            (
+                DirectEditDiff::Redacted,
+                "diff omitted · secret content redacted",
+            ),
+            (
+                DirectEditDiff::UnsafeToScrub,
+                "diff omitted · cannot scrub secrets safely",
+            ),
+        ] {
+            let mut display = PlainDisplay::new("Provider", "model", None);
+            display.set_edit_diff(EditDiff::Full);
+            let rows = display.observe_outcome(&direct_edit_outcome(diff));
+            assert_eq!(
+                rows,
+                vec![
+                    "Direct edit".to_string(),
+                    "  modified src/lib.rs · +2 −1".to_string(),
+                    format!("  {reason}"),
+                ]
+            );
+            assert!(rows.iter().all(|line| !line.contains("old();")));
+        }
+    }
+
     #[test]
     fn plain_rendering_is_identical_text_without_escape_codes() {
         let mut display = PlainDisplay::new("Provider", "model", Some(128_000));
@@ -2456,6 +2703,7 @@ mod tests {
                 0,
                 false,
             )],
+            direct_diff: None,
         });
         let mut summary = stats_summary();
         summary.peak_prompt_tokens = 12_800;
@@ -2496,6 +2744,7 @@ mod tests {
                     0,
                     false,
                 )],
+                direct_diff: None,
             },
             start,
         );

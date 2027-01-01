@@ -13,8 +13,9 @@ use std::time::SystemTime;
 
 use crate::client::{
     self, AiProviders, AuthMethod, ContextManagement, ContextPolicy,
-    IntelligentToolResultTrim, ModelInfo, SegmentRetention,
+    EditDiff, IntelligentToolResultTrim, ModelInfo, SegmentRetention,
     DEFAULT_CHECKPOINT_ACTIVATION_PERCENT, DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
+    DEFAULT_EDIT_DIFF,
     DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS, DEFAULT_COLLAPSE_TARGET_PERCENT,
     DEFAULT_COLLAPSE_TRIGGER_PERCENT, DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -124,6 +125,7 @@ pub struct SettingDef {
 }
 
 const TEXTUAL_TOOL_CALL_CHOICES: &[&str] = &["off", "execute"];
+const EDIT_DIFF_CHOICES: &[&str] = &["off", "summary", "full"];
 const CONTEXT_MANAGEMENT_CHOICES: &[&str] = &["checkpoint", "off"];
 const TRIM_CHOICES: &[&str] = &["on", "off"];
 const SFX_CHOICES: &[&str] = &["off", "on"];
@@ -269,6 +271,14 @@ static REGISTRY: &[SettingDef] = &[
         kind: Kind::Pick(ON_OFF_CHOICES),
         scope: Scope::Profile,
         description: "Write session research logs",
+    },
+    SettingDef {
+        key: "edit_diff",
+        label: "Direct edit diff",
+        group: Group::Display,
+        kind: Kind::Pick(EDIT_DIFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Show direct-edit diffs in CLI live display: off, summary or full",
     },
     SettingDef {
         key: "markdown",
@@ -691,6 +701,7 @@ impl SettingDef {
             "system_prompt_extra" => SettingValue::Text(String::new()),
             "schedule_tool" => SettingValue::Bool(crate::schedule::DEFAULT_SCHEDULE_TOOL),
             "edit_tool" => SettingValue::Bool(true),
+            "edit_diff" => SettingValue::Pick(DEFAULT_EDIT_DIFF.as_str().to_string()),
             "daemon_provider_keys" => SettingValue::Bool(crate::client::DEFAULT_DAEMON_PROVIDER_KEYS),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
             "max_parallel_shell_calls" => {
@@ -996,6 +1007,7 @@ impl SettingDef {
             "turn_summary" => format!("\"{}\"", if DEFAULT_TURN_SUMMARY { "on" } else { "off" }),
             "schedule_tool" => crate::schedule::DEFAULT_SCHEDULE_TOOL.to_string(),
             "edit_tool" => true.to_string(),
+            "edit_diff" => format!("\"{}\"", DEFAULT_EDIT_DIFF.as_str()),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
@@ -1392,6 +1404,14 @@ impl SettingsStore {
                     if on { "on" } else { "off" }.into(),
                 )
             }
+            "edit_diff" => match profile.edit_diff {
+                Some(mode) => (
+                    SettingValue::Pick(mode.as_str().to_string()),
+                    Source::Profile,
+                    mode.as_str().to_string(),
+                ),
+                None => default_state(def),
+            },
             "provider" => {
                 if let Some(provider) = profile.provider.as_deref() {
                     (
@@ -2234,6 +2254,10 @@ fn profile_changes_for_set(
         "capabilities.shell" => changes.shell = Some(Some(boolean()?)),
         "schedule_tool" => changes.schedule_tool = Some(Some(boolean()?)),
         "edit_tool" => changes.edit_tool = Some(Some(boolean()?)),
+        "edit_diff" => {
+            let mode = EditDiff::parse(&text()?)?;
+            changes.edit_diff = Some(Some(mode));
+        }
         "textual_tool_calls" => {
             let raw = text()?;
             let execute = match raw.as_str() {
@@ -2338,6 +2362,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "capabilities.shell" => changes.shell = Some(None),
         "schedule_tool" => changes.schedule_tool = Some(None),
         "edit_tool" => changes.edit_tool = Some(None),
+        "edit_diff" => changes.edit_diff = Some(None),
         "textual_tool_calls" => changes.textual_tool_calls = Some(None),
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
@@ -2444,6 +2469,7 @@ mod tests {
             "capabilities.shell",
             "schedule_tool",
             "edit_tool",
+            "edit_diff",
         ];
         let profile_defs: Vec<&str> = registry()
             .iter()
@@ -2541,6 +2567,10 @@ mod tests {
         assert_eq!(
             setting_def("turn_summary").unwrap().default_value(),
             SettingValue::Pick(if cfg.turn_summary { "on" } else { "off" }.to_string())
+        );
+        assert_eq!(
+            setting_def("edit_diff").unwrap().default_value(),
+            SettingValue::Pick(cfg.edit_diff.as_str().to_string())
         );
         assert_eq!(
             setting_def("textual_tool_calls").unwrap().default_value(),
@@ -3156,6 +3186,65 @@ mod tests {
         assert!(!text4.contains("context_window = 32000"), "{text4}");
         let reset_again = store.reset("r", "context_window").unwrap();
         assert_eq!(reset_again.source, Source::NotDeclared);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edit_diff_setting_resolves_default_override_and_validation() {
+        let (dir, store) = make_store("gev-settings-edit-diff");
+        std::fs::write(
+            &store.ai_path,
+            "provider = \"Alpha\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        write_named(&store, "r", "provider = \"Alpha\"\n");
+        let def = setting_def("edit_diff").unwrap();
+        let labels: Vec<String> = def
+            .options(&find_state(&store.state("r").unwrap(), "edit_diff"))
+            .unwrap()
+            .into_iter()
+            .map(|option| option.label)
+            .collect();
+        assert_eq!(labels, ["off", "summary", "full"]);
+        for bad in ["on", "verbose", "SUMMARY"] {
+            assert!(def.parse_input(bad).is_err(), "{bad}");
+        }
+
+        let state = store.state("r").unwrap();
+        let omitted = find_state(&state, "edit_diff");
+        assert_eq!(omitted.value, SettingValue::Pick("summary".to_string()));
+        assert_eq!(omitted.source, Source::Default);
+        assert_eq!(omitted.display, "summary");
+        let profile = profile::load_profile_for_settings(&store.profiles_dir, "r").unwrap();
+        assert_eq!(profile.edit_diff, None);
+        let providers = AiProviders::load_from(&store.ai_path);
+        let cfg = profile::resolve_profile_config(
+            &providers,
+            &crate::aistate::AiSlice::default(),
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(cfg.edit_diff, EditDiff::Summary);
+
+        let set = store
+            .set("r", "edit_diff", SettingValue::Pick("full".to_string()))
+            .unwrap();
+        assert_eq!(set.value, SettingValue::Pick("full".to_string()));
+        assert_eq!(set.source, Source::Profile);
+        assert_eq!(set.display, "full");
+        let profile = profile::load_profile_for_settings(&store.profiles_dir, "r").unwrap();
+        assert_eq!(profile.edit_diff, Some(EditDiff::Full));
+        let cfg = profile::resolve_profile_config(
+            &providers,
+            &crate::aistate::AiSlice::default(),
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(cfg.edit_diff, EditDiff::Full);
+
+        let reset = store.reset("r", "edit_diff").unwrap();
+        assert_eq!(reset.value, SettingValue::Pick("summary".to_string()));
+        assert_eq!(reset.source, Source::Default);
         std::fs::remove_dir_all(&dir).ok();
     }
 

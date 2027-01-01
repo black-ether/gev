@@ -1587,7 +1587,9 @@ impl Session {
         let Ok(NativeArguments::Edit(args)) = &call.decoded_arguments else {
             unreachable!("only a validated edit can commit");
         };
-        let evidence = applied.evidence(Path::new(&args.path), self.log.is_some());
+        // Always build the A3 unified-hunk evidence so the live display can
+        // use it even when recording is off; never re-read the file here.
+        let evidence = applied.evidence(Path::new(&args.path), true);
         let source = FileChangeSource::DirectEdit;
         if let Some(log) = &self.log {
             let invocation = batch.slots[index].invocation;
@@ -1623,6 +1625,12 @@ impl Session {
             removed_lines: evidence.removed_lines as u64,
             binary: false,
         }];
+        let direct_diff = Some(match ailog::scrub_diff_preview(&self.secrets, evidence.diff.as_deref()) {
+            Ok(text) => DirectEditDiff::Available(text),
+            Err("redacted") => DirectEditDiff::Redacted,
+            Err("omitted_size") => DirectEditDiff::OmittedSize,
+            Err(_) => DirectEditDiff::UnsafeToScrub,
+        });
         self.segments.record_file_changes(source, files.clone());
         outcomes.push(Outcome::FileChanges {
             source,
@@ -1631,6 +1639,7 @@ impl Session {
             turn_id: batch.origin.turn,
             request_id: batch.origin.request,
             files,
+            direct_diff,
         });
     }
 
@@ -2221,6 +2230,7 @@ impl Session {
             turn_id: origin.turn,
             request_id: origin.request,
             files,
+            direct_diff: None,
         });
     }
 
