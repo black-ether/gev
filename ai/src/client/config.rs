@@ -485,6 +485,8 @@ pub const DEFAULT_REASONING_KEEP: bool = false;
 pub const DEFAULT_TURN_SUMMARY: bool = true;
 /// Default and accepted range for the profile shell-execution timeout.
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
+/// Default non-execution turn timeout in seconds (0 = no cap).
+pub const DEFAULT_TURN_TIMEOUT_S: u64 = 0;
 pub const DEFAULT_DAEMON_PROVIDER_KEYS: bool = true;
 pub const MIN_SHELL_TIMEOUT_SECONDS: u64 = 1;
 pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 86_400;
@@ -633,6 +635,8 @@ pub struct AiConfig {
     pub temperature: Option<f64>,
     /// Profile shell-execution timeout in seconds (1..=86400, default 300).
     pub shell_timeout_seconds: u64,
+    /// Profile non-execution turn timeout in seconds (0 = no cap).
+    pub turn_timeout_s: u64,
     /// Profile recording switch (`recording = "on"|"off"`, default on).
     pub recording: bool,
     /// Allow scheduling on hosts that install a schedule submitter.
@@ -750,6 +754,7 @@ impl Default for AiConfig {
             context_window: None,
             temperature: None,
             shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
+            turn_timeout_s: DEFAULT_TURN_TIMEOUT_S,
             recording: DEFAULT_RECORDING,
             schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
             edit_tool: true,
@@ -1718,6 +1723,7 @@ pub fn config_for(
         context_window: None,
         temperature: None,
         shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
+        turn_timeout_s: DEFAULT_TURN_TIMEOUT_S,
         recording: DEFAULT_RECORDING,
         schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
         edit_tool: true,

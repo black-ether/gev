@@ -18,6 +18,7 @@ use crate::recording::{FinalIo, Recording, Setting};
 #[path = "session_driver/budget_tests.rs"]
 mod budget_tests;
 
+#[cfg(test)]
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct NonExecutionBudget {
@@ -99,6 +100,7 @@ pub(crate) struct Boundary<'a> {
 pub(crate) struct Driver {
     session: Session,
     recording: Recording,
+    turn_timeout: Option<Duration>,
     #[cfg(test)]
     pub(crate) timeout: Option<Duration>,
     #[cfg(test)]
@@ -139,6 +141,8 @@ impl Driver {
         system_prompt: &str,
         kind: gev_ai::context::HostPromptKind,
     ) -> Self {
+        let turn_timeout = (cfg.turn_timeout_s > 0)
+            .then(|| Duration::from_secs(cfg.turn_timeout_s));
         session.set_config(cfg);
         session.set_host_prompt(system_prompt.to_string(), kind);
         if let Some(store) = store {
@@ -147,6 +151,7 @@ impl Driver {
         Self {
             session,
             recording: Recording::new(Setting::Off),
+            turn_timeout,
             #[cfg(test)]
             timeout: None,
             #[cfg(test)]
@@ -460,10 +465,15 @@ impl Driver {
         mut observe: impl FnMut(Boundary),
         mut capture: impl FnMut(&[Outcome], &Session),
     ) {
-        let timeout = TURN_TIMEOUT;
         #[cfg(test)]
-        let timeout = self.timeout.unwrap_or(timeout);
-        let mut budget = shell.then(|| NonExecutionBudget::new(self.now(), timeout));
+        let timeout = self.timeout.or(self.turn_timeout);
+        #[cfg(not(test))]
+        let timeout = self.turn_timeout;
+        let mut budget = if shell {
+            timeout.map(|timeout| NonExecutionBudget::new(self.now(), timeout))
+        } else {
+            None
+        };
         if cancelled() {
             // A cancellation observed before the drive
             // begins (a preset cancel) is an explicit
@@ -539,7 +549,7 @@ impl Driver {
 
         #[cfg(test)]
         if self.disconnect { self.session.disconnect_fixture(); }
-        let deadline = Instant::now() + timeout;
+        let deadline = timeout.map(|timeout| (self.now(), timeout));
         loop {
             if cancelled() {
                 self.cancel_observed(&mut observe);
@@ -594,7 +604,11 @@ impl Driver {
             if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) || ended {
                 return;
             }
-            if !shell && Instant::now() >= deadline {
+            if !shell
+                && deadline.is_some_and(|(start, timeout)| {
+                    self.now().saturating_duration_since(start) >= timeout
+                })
+            {
                 emit(Event::TimedOut);
                 return;
             }

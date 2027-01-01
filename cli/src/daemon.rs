@@ -66,7 +66,7 @@
 //! `Released`/EOF before returning the decided
 //! outcome; EOF or timeout without `Released` after
 //! `Finished` is release-unobserved, not outcome
-//! failure, and never hangs for the turn timeout. EOF
+//! failure, and never waits indefinitely for release. EOF
 //! before `Finished`, or `Released` before `Finished`,
 //! is protocol failure. Stale version combinations
 //! refuse cleanly at admission and at the request
@@ -359,7 +359,7 @@ use gev_ai::session::Session;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::embedded::{daemon_executor, ProcessExecutor};
-use crate::session_driver::{Driver, Event, LogSetting, Output, TURN_TIMEOUT};
+use crate::session_driver::{Driver, Event, LogSetting, Output};
 use crate::{Selection, Turn};
 
 /// Protocol version 2 (PG2 + G3/E1): version 1 requests carried
@@ -2123,7 +2123,7 @@ fn ask_over_ipc(
     // The environment snapshot is no longer needed on the client once the
     // create frame is on the wire.
     drop(request);
-    stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
+    stream.set_read_timeout(None)?;
     let mut output = Output::default();
     let mut session_id = String::new();
     // Consumer completion (`Finished`) decides the
@@ -2132,7 +2132,7 @@ fn ask_over_ipc(
     // (protocol v5 lifecycle, module doc). EOF or
     // timeout without `Released` after `Finished` is
     // release-unobserved — the decided outcome still
-    // returns, never hanging for the turn timeout —
+    // returns, never waiting indefinitely for release —
     // while EOF before `Finished` or `Released`
     // before `Finished` is protocol failure.
     let mut finished: Option<Result<String, i32>> = None;
@@ -2377,7 +2377,7 @@ fn attach_over_ipc(turn_id: &str) -> io::Result<Result<String, i32>> {
             "attach": { "turn_id": turn_id, "after_sequence": 0 },
         }),
     )?;
-    stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
+    stream.set_read_timeout(None)?;
     // The first frame is either an error reply or the
     // first buffered event.
     let raw = read_frame_bytes(&mut stream)?;

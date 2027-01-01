@@ -4548,7 +4548,9 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
             ],
         );
         let (home, _) = se1_f_profile_home(
-            "driver-redispatch-stop", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+            "driver-redispatch-stop",
+            &stub,
+            "provider = \"Flow Alpha\"\nturn_timeout_s = 300\n[capabilities]\nshell = true\n",
         );
         let (cfg, store, _) = prepare(
             &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
@@ -4614,6 +4616,80 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
     }
 }
 
+#[test]
+fn default_turn_timeout_is_uncapped() {
+    use crate::session_driver::{Driver, Event};
+    use gev_ai::exec::{mock::MockExecutor, ExecDialect, ExecOutcome, ExecScope, ResolvedShell};
+    use gev_ai::session::Outcome;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let stub = start_flow_replies(
+        true,
+        vec![
+            FlowReply::Shell("exit 9"),
+            FlowReply::Text(FLOW_REPLY),
+        ],
+    );
+    let (home, _) = se1_f_profile_home(
+        "driver-default-uncapped",
+        &stub,
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+    );
+    let (cfg, store, _) = prepare(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .unwrap();
+    assert_eq!(cfg.turn_timeout_s, 0);
+    let mut driver = Driver::new(cfg, store, "", gev_ai::context::HostPromptKind::Cli);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(9));
+    driver.attach_shell_executor(mock.clone()).unwrap();
+    driver
+        .attach_exec_scope(ExecScope::new(
+            std::env::current_dir().unwrap(),
+            ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: std::env::current_exe().unwrap(),
+            },
+            vec![],
+        ))
+        .unwrap();
+    let base = Instant::now();
+    let tick = Arc::new(AtomicU64::new(0));
+    let clock_tick = tick.clone();
+    driver.clock = Some(Box::new(move || {
+        let step = clock_tick.fetch_add(1, Ordering::SeqCst);
+        base + Duration::from_secs(step.saturating_mul(200))
+    }));
+    let timed_out = Cell::new(false);
+    let ended = Cell::new(false);
+    driver.drive_shell(
+        "question",
+        "question".into(),
+        &Turn::bare("question").target,
+        None,
+        || false,
+        |event| {
+            match event {
+                Event::TimedOut => timed_out.set(true),
+                Event::Engine(Outcome::TurnEnded) => ended.set(true),
+                _ => {}
+            }
+            true
+        },
+        |_| {},
+        |_, _| {},
+    );
+    assert!(!timed_out.get());
+    assert!(ended.get());
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(stub.dropped(), 0);
+}
 
 #[test]
 fn nt1_step4_cli_profile_resolves_inline_output_limits() {

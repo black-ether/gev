@@ -156,6 +156,7 @@ fn cfg(base_url: &str) -> AiConfig {
         context_window: None,
         temperature: None,
         shell_timeout_seconds: 300,
+        turn_timeout_s: 0,
         recording: true,
         schedule_tool: gev_ai::schedule::DEFAULT_SCHEDULE_TOOL,
         edit_tool: true,

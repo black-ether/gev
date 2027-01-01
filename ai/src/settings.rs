@@ -23,7 +23,7 @@ use crate::client::{
     DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
     DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_KEEP,
     DEFAULT_REASONING_LINES, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
-    DEFAULT_TURN_SUMMARY,
+    DEFAULT_TURN_SUMMARY, DEFAULT_TURN_TIMEOUT_S,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_REASONING_LINES, MAX_SHELL_TIMEOUT_SECONDS,
     MIN_SHELL_TIMEOUT_SECONDS,
@@ -396,6 +396,17 @@ static REGISTRY: &[SettingDef] = &[
     },
     // Limits
     SettingDef {
+        key: "turn_timeout_s",
+        label: "Turn timeout",
+        group: Group::Limits,
+        kind: Kind::Int {
+            min: 0,
+            max: u64::MAX,
+        },
+        scope: Scope::Profile,
+        description: "Non-execution time cap per turn in seconds (0 = no cap)",
+    },
+    SettingDef {
         key: "max_inline_output_bytes",
         label: "Inline output bytes",
         group: Group::Limits,
@@ -715,6 +726,7 @@ impl SettingDef {
                 if DEFAULT_TURN_SUMMARY { "on" } else { "off" }.to_string(),
             ),
             "shell_timeout_seconds" => SettingValue::Int(DEFAULT_SHELL_TIMEOUT_SECONDS),
+            "turn_timeout_s" => SettingValue::Int(DEFAULT_TURN_TIMEOUT_S),
             "recording" => SettingValue::Pick(
                 if DEFAULT_RECORDING { "on" } else { "off" }.to_string(),
             ),
@@ -1009,6 +1021,7 @@ impl SettingDef {
             "edit_tool" => true.to_string(),
             "edit_diff" => format!("\"{}\"", DEFAULT_EDIT_DIFF.as_str()),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
+            "turn_timeout_s" => DEFAULT_TURN_TIMEOUT_S.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
             "markdown" => format!("\"{}\"", if DEFAULT_MARKDOWN { "on" } else { "off" }),
@@ -1491,6 +1504,7 @@ impl SettingsStore {
                 numeric_option_state(def, profile.max_parallel_shell_calls.map(|n| n as u64))
             }
             "shell_timeout_seconds" => numeric_option_state(def, profile.shell_timeout_seconds),
+            "turn_timeout_s" => numeric_option_state(def, profile.turn_timeout_s),
             "reasoning_keep" => on_off_option_state(def, profile.reasoning_keep),
             "turn_summary" => on_off_option_state(def, profile.turn_summary),
             "recording" => on_off_option_state(def, profile.recording),
@@ -2276,6 +2290,7 @@ fn profile_changes_for_set(
         }
         "reasoning_lines" => changes.reasoning_lines = Some(Some(number()?)),
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(Some(number()?)),
+        "turn_timeout_s" => changes.turn_timeout_s = Some(Some(number()?)),
         "reasoning_keep" => {
             changes.reasoning_keep = Some(Some(parse_on_off(&text()?, "reasoning_keep")?))
         }
@@ -2367,6 +2382,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(None),
+        "turn_timeout_s" => changes.turn_timeout_s = Some(None),
         "shell_env_allow" => changes.shell_env_allow = Some(None),
         "reasoning_keep" => changes.reasoning_keep = Some(None),
         "turn_summary" => changes.turn_summary = Some(None),
@@ -2455,6 +2471,7 @@ mod tests {
             "reasoning_keep",
             "turn_summary",
             "shell_timeout_seconds",
+            "turn_timeout_s",
             "recording",
             "temperature",
             "markdown",
@@ -2514,6 +2531,7 @@ mod tests {
         cfg.collapse_target_percent = 1;
         cfg.collapse_protect_recent_segments = 0;
         cfg.reasoning_lines = 1;
+        cfg.turn_timeout_s = 7;
         cfg.reasoning_keep = true;
         cfg.turn_summary = false;
         cfg.textual_tool_calls_execute = true;
@@ -2611,6 +2629,10 @@ mod tests {
             SettingValue::Int(cfg.shell_timeout_seconds)
         );
         assert_eq!(
+            setting_def("turn_timeout_s").unwrap().default_value(),
+            SettingValue::Int(cfg.turn_timeout_s)
+        );
+        assert_eq!(
             setting_def("recording").unwrap().default_value(),
             SettingValue::Pick(if cfg.recording { "on" } else { "off" }.to_string())
         );
@@ -2682,6 +2704,7 @@ mod tests {
                 SettingValue::Text("line one\nline two".to_string()),
             ),
             ("shell_timeout_seconds", SettingValue::Int(45)),
+            ("turn_timeout_s", SettingValue::Int(0)),
             ("reasoning_keep", SettingValue::Pick("on".to_string())),
             ("turn_summary", SettingValue::Pick("off".to_string())),
             ("recording", SettingValue::Pick("off".to_string())),
@@ -3112,10 +3135,16 @@ mod tests {
             setting_def("shell_timeout_seconds").unwrap().parse_input("86401").is_err(),
             true
         );
+        assert_eq!(
+            setting_def("turn_timeout_s").unwrap().parse_input("0").unwrap(),
+            SettingValue::Int(0)
+        );
+        assert!(setting_def("turn_timeout_s").unwrap().parse_input("-1").is_err());
         let (_dir, store) = make_store("gev-settings-new-profile");
         write_named(&store, "r", "provider = \"Alpha\"\n");
         for (key, raw) in [
             ("shell_timeout_seconds", "12"),
+            ("turn_timeout_s", "300"),
             ("recording", "off"),
             ("temperature", "0.7"),
             ("markdown", "off"),

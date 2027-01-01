@@ -61,7 +61,7 @@ use crate::client::{
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
     DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
     DEFAULT_MARKDOWN, DEFAULT_QUIET, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
-    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+    DEFAULT_TURN_TIMEOUT_S, HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_SHELL_TIMEOUT_SECONDS, MIN_SHELL_TIMEOUT_SECONDS,
 };
 use crate::persist::{self, TransactOpts};
@@ -150,6 +150,9 @@ pub struct Profile {
     /// Shell-execution timeout in seconds; omitted means 300.
     /// Accepted range is 1..=86400.
     pub shell_timeout_seconds: Option<u64>,
+    /// Non-execution turn timeout in seconds; omitted means 0 (no cap).
+    /// A positive value caps model/provider waiting time.
+    pub turn_timeout_s: Option<u64>,
     /// Research recording switch; omitted means on.
     pub recording: Option<bool>,
     /// Permit the native schedule tool on supporting hosts. Omitted means on.
@@ -684,6 +687,20 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             Some(number as u64)
         }
     };
+    let turn_timeout_s = match table.get("turn_timeout_s") {
+        None => None,
+        Some(value) => {
+            let number = value.as_integer().ok_or_else(|| {
+                malformed("'turn_timeout_s' must be a non-negative integer".to_string())
+            })?;
+            if number < 0 {
+                return Err(malformed(format!(
+                    "'turn_timeout_s' must be a non-negative integer (got {number})"
+                )));
+            }
+            Some(number as u64)
+        }
+    };
     let shell_env_allow = match table.get("shell_env_allow") {
         None => None,
         Some(value) => Some(parse_shell_env_allow_value(value).map_err(malformed)?),
@@ -921,6 +938,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         reasoning_keep,
         turn_summary,
         shell_timeout_seconds,
+        turn_timeout_s,
         shell_env_allow,
         recording,
         schedule_tool,
@@ -1473,6 +1491,12 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS)
         ));
     }
+    if explicit || profile.turn_timeout_s.is_some() {
+        text.push_str(&format!(
+            "turn_timeout_s = {}\n",
+            profile.turn_timeout_s.unwrap_or(DEFAULT_TURN_TIMEOUT_S)
+        ));
+    }
     if explicit || profile.recording.is_some() {
         text.push_str(&format!(
             "recording = \"{}\"\n",
@@ -1761,6 +1785,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
     /// `Some(None)` clears it back to 300.
     pub shell_timeout_seconds: Option<Option<u64>>,
+    /// `Some(Some(n))` sets non-execution turn timeout seconds;
+    /// `Some(None)` clears it back to 0 (no cap).
+    pub turn_timeout_s: Option<Option<u64>>,
     /// `Some(Some(entries))` sets exact shell-environment allowlist names;
     /// `Some(None)` clears the list back to empty.
     pub shell_env_allow: Option<Option<Vec<String>>>,
@@ -2015,6 +2042,13 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         set_scalar_span(
             &mut out,
             "shell_timeout_seconds",
+            timeout.as_ref().map(|n| n.to_string()),
+        );
+    }
+    if let Some(timeout) = &changes.turn_timeout_s {
+        set_scalar_span(
+            &mut out,
+            "turn_timeout_s",
             timeout.as_ref().map(|n| n.to_string()),
         );
     }
@@ -3393,6 +3427,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.shell_timeout_seconds = profile
         .shell_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
+    cfg.turn_timeout_s = profile.turn_timeout_s.unwrap_or(DEFAULT_TURN_TIMEOUT_S);
     cfg.shell_env_allow = profile.shell_env_allow.clone().unwrap_or_default();
     cfg.recording = profile.recording.unwrap_or(DEFAULT_RECORDING);
     cfg.schedule_tool = profile
@@ -5823,10 +5858,11 @@ mod nt1_step4_profile_tests {
     fn runtime_settings_resolve_and_apply_to_config() {
         let parsed = parse_profile(
             "r",
-            "provider = \"Alpha\"\nshell_timeout_seconds = 12\nrecording = \"off\"\ntemperature = 0.7\nmarkdown = \"off\"\nquiet = \"on\"\n",
+            "provider = \"Alpha\"\nshell_timeout_seconds = 12\nturn_timeout_s = 45\nrecording = \"off\"\ntemperature = 0.7\nmarkdown = \"off\"\nquiet = \"on\"\n",
         )
         .unwrap();
         assert_eq!(parsed.shell_timeout_seconds, Some(12));
+        assert_eq!(parsed.turn_timeout_s, Some(45));
         assert_eq!(parsed.recording, Some(false));
         assert_eq!(parsed.temperature, Some(0.7));
         assert_eq!(parsed.markdown, Some(false));
@@ -5834,12 +5870,14 @@ mod nt1_step4_profile_tests {
         let slice = AiSlice::default();
         let base = resolve_profile_config(&providers(), &slice, &parsed).unwrap();
         assert_eq!(base.shell_timeout_seconds, 12);
+        assert_eq!(base.turn_timeout_s, 45);
         assert!(!base.recording);
         assert_eq!(base.temperature, Some(0.7));
         assert!(!base.markdown);
         assert!(base.quiet);
         let rendered = render_profile(&parsed, None);
         assert!(rendered.contains("shell_timeout_seconds = 12"), "{rendered}");
+        assert!(rendered.contains("turn_timeout_s = 45"), "{rendered}");
         assert!(rendered.contains("recording = \"off\""), "{rendered}");
         assert!(rendered.contains("temperature = 0.7"), "{rendered}");
         assert!(rendered.contains("markdown = \"off\""), "{rendered}");
@@ -5848,6 +5886,7 @@ mod nt1_step4_profile_tests {
             &rendered,
             &ProfileChanges {
                 shell_timeout_seconds: Some(Some(9)),
+                turn_timeout_s: Some(Some(9)),
                 recording: Some(Some(true)),
                 temperature: Some(None),
                 markdown: Some(Some(true)),
@@ -5857,6 +5896,7 @@ mod nt1_step4_profile_tests {
         );
         let reparsed = parse_profile("r", &edited).unwrap();
         assert_eq!(reparsed.shell_timeout_seconds, Some(9));
+        assert_eq!(reparsed.turn_timeout_s, Some(9));
         assert_eq!(reparsed.recording, Some(true));
         assert_eq!(reparsed.temperature, None);
         assert_eq!(reparsed.markdown, Some(true));
@@ -5864,6 +5904,8 @@ mod nt1_step4_profile_tests {
         for bad in [
             "shell_timeout_seconds = 0\n",
             "shell_timeout_seconds = 86401\n",
+            "turn_timeout_s = -1\n",
+            "turn_timeout_s = \"300\"\n",
             "recording = \"maybe\"\n",
             "markdown = true\n",
             "temperature = 2.5\n",
