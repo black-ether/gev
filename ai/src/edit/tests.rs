@@ -301,6 +301,72 @@ fn closest_block_classifies_differences_and_marks_copy_boundaries() {
 }
 
 #[test]
+fn closest_block_prefers_shift_recovering_a_trimmed_or_folded_line() {
+    for (old, file, difference, block) in [
+        (
+            "begin apples section\nexpected middle\nend apples section\n",
+            "begin apples section\n    end apples section\nunrelated next line\n",
+            "Expected line missing near line 2.",
+            "begin apples section\n    end apples section\n",
+        ),
+        (
+            "begin apples section\nend apples section\n",
+            "begin apples section\nextra line within the block\nEND APPLES SECTION\nunrelated next line\n",
+            "Extra file line at line 2.",
+            "begin apples section\nextra line within the block\nEND APPLES SECTION\n",
+        ),
+    ] {
+        let refused = request("p", &[(old, "replacement")])
+            .replacement_bytes(Path::new("p"), file.as_bytes())
+            .unwrap_err();
+        assert!(refused.contains(difference), "{refused}");
+        assert!(
+            refused.contains(&format!(
+                "File block (includes final newline):\n{block}End file block."
+            )),
+            "{refused}"
+        );
+        assert!(!refused.contains("unrelated next line"), "{refused}");
+    }
+
+    let old = "begin apples section\nend apples section\n";
+    let file = b"begin apples section\nunrelated next line\n";
+    let refused = request("p", &[(old, "replacement")])
+        .replacement_bytes(Path::new("p"), file)
+        .unwrap_err();
+    assert!(refused.contains("Escaped excerpt"), "{refused}");
+    assert!(refused.contains("Reread"), "{refused}");
+    assert!(!refused.contains("Retry with old copied"), "{refused}");
+}
+
+#[test]
+fn closest_block_distinguishes_scoring_boundary_from_eof() {
+    let prefix = format!("{}\n{}\n", "a".repeat(8191), "b".repeat(8191));
+    assert_eq!(prefix.len(), 16 * 1024);
+    let file = format!("{prefix}actual third line\n");
+    let old = format!("{prefix}expected third line\n");
+    let edit = request("p", &[(&old, "replacement")]);
+
+    let limited = edit
+        .replacement_bytes(Path::new("p"), file.as_bytes())
+        .unwrap_err();
+    assert!(limited.contains("comparison limit"), "{limited}");
+    assert!(
+        limited.contains("Comparison stopped before line 3."),
+        "{limited}"
+    );
+    assert!(limited.contains("Reread"), "{limited}");
+    assert!(!limited.contains("Expected line missing"), "{limited}");
+    assert!(!limited.contains("Retry with old copied"), "{limited}");
+
+    let eof = edit
+        .replacement_bytes(Path::new("p"), prefix.as_bytes())
+        .unwrap_err();
+    assert!(eof.contains("Expected line missing near line 3."), "{eof}");
+    assert!(!eof.contains("comparison limit"), "{eof}");
+}
+
+#[test]
 fn diagnostics_cap_evidence_and_distinguish_insufficient_searches() {
     let huge = format!("{}file", "界".repeat(100_000));
     let old = format!("{}expected", "界".repeat(100_000));

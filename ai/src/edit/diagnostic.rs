@@ -327,7 +327,7 @@ impl<'a> Search<'a> {
     fn evaluate<'b>(&'b self, file: &'b str, candidate: Candidate) -> Option<Evidence<'b>> {
         let end = candidate.end.unwrap_or(file.len());
         let window = prefix(&file[candidate.start..end], SCORE_BYTES);
-        let window_cut = candidate.start + window.len() < end && !window.ends_with('\n');
+        let window_cut = candidate.start + window.len() < end;
         let count = self.old.len();
         let mut rows: Vec<_> = window.split_inclusive('\n').take(count + 1).collect();
         let mut block_start = candidate.start;
@@ -357,12 +357,14 @@ impl<'a> Search<'a> {
             .iter()
             .zip(&rows)
             .position(|(&expected, &actual)| line_score(expected, content(actual)) == 0);
-        let mut best = self.align(&rows, None);
+        let mut best = self.align(&rows, None, window_cut);
         if block_end_adjustment == 0 {
             if let Some(index) = mismatch {
                 for shift in [Shift::Extra(index), Shift::Missing(index)] {
-                    let alternative = self.align(&rows, Some(shift));
-                    if alternative.score > best.score {
+                    let alternative = self.align(&rows, Some(shift), window_cut);
+                    // A recovered trimmed or folded row can exactly offset
+                    // the shift penalty and still establish a better span.
+                    if (alternative.score, alternative.matched) > (best.score, best.matched) {
                         best = alternative;
                     }
                 }
@@ -388,10 +390,16 @@ impl<'a> Search<'a> {
             rows: block_rows,
             difference: best.difference,
             limited,
+            anchored: best.first_match == Some(0) && best.last_match == block_rows.checked_sub(1),
         })
     }
 
-    fn align<'b>(&'b self, rows: &[&'b str], shift: Option<Shift>) -> Alignment<'b> {
+    fn align<'b>(
+        &'b self,
+        rows: &[&'b str],
+        shift: Option<Shift>,
+        window_cut: bool,
+    ) -> Alignment<'b> {
         let mut result = Alignment::default();
         let mut actual_row = 0;
         for (index, expected) in self.old.iter().copied().enumerate() {
@@ -408,9 +416,11 @@ impl<'a> Search<'a> {
                 actual_row += 1;
             }
             let Some(&row) = rows.get(actual_row) else {
-                result
-                    .difference
-                    .get_or_insert(Difference::Missing(actual_row, expected));
+                result.difference.get_or_insert(if window_cut {
+                    Difference::Unscored(actual_row)
+                } else {
+                    Difference::Missing(actual_row, expected)
+                });
                 continue;
             };
             let actual = content(row);
@@ -418,6 +428,8 @@ impl<'a> Search<'a> {
             result.score += score;
             if score > 0 {
                 result.matched += 1;
+                result.first_match.get_or_insert(actual_row);
+                result.last_match = Some(actual_row);
                 result.distinctive |= expected
                     .chars()
                     .filter(|c| !c.is_whitespace())
@@ -504,6 +516,8 @@ struct Alignment<'a> {
     matched: usize,
     distinctive: bool,
     rows: usize,
+    first_match: Option<usize>,
+    last_match: Option<usize>,
     difference: Option<Difference<'a>>,
 }
 
@@ -511,6 +525,7 @@ enum Difference<'a> {
     Line(usize, &'a str, &'a str),
     Missing(usize, &'a str),
     Extra(usize, &'a str),
+    Unscored(usize),
 }
 
 struct Evidence<'a> {
@@ -520,6 +535,7 @@ struct Evidence<'a> {
     rows: usize,
     difference: Option<Difference<'a>>,
     limited: bool,
+    anchored: bool,
 }
 
 fn closest(file: &str, old: &str, budget: usize) -> String {
@@ -593,6 +609,13 @@ impl Evidence<'_> {
                 let _ = writeln!(message, "Extra file line at line {}.", self.line + row);
                 let _ = writeln!(excerpt, "Extra line: {}", escaped(actual, EXCERPT_BYTES));
             }
+            Some(Difference::Unscored(row)) => {
+                let _ = writeln!(
+                    message,
+                    "Comparison stopped before line {}.",
+                    self.line + row
+                );
+            }
             None => message.push_str("The line span or its final newline differs.\n"),
         }
         let block_header = if block.ends_with('\n') {
@@ -602,7 +625,8 @@ impl Evidence<'_> {
         };
         let block_footer = "End file block. Retry with old copied from the file block.";
         let separator = if block.ends_with('\n') { "" } else { "\n" };
-        if !self.limited
+        if self.anchored
+            && !self.limited
             && self.rows <= BLOCK_LINES
             && message.len()
                 + block_header.len()
