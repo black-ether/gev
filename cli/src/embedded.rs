@@ -333,7 +333,7 @@ fn deliver(
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct EmbeddedOwner {
-    executor: Arc<PlatformExecutor>,
+    executor: Option<Arc<PlatformExecutor>>,
     driver: Driver,
     attached: bool,
     turn: Turn,
@@ -368,6 +368,17 @@ impl EmbeddedOwner {
         prompt: &str,
         logging: Setting,
     ) -> Result<Self, String> {
+        Self::bind_session_with_shell(session, config, store, prompt, logging, true)
+    }
+
+    fn bind_session_with_shell(
+        session: Option<Session>,
+        config: gev_ai::client::AiConfig,
+        store: Option<crate::Store>,
+        prompt: &str,
+        logging: Setting,
+        shell: bool,
+    ) -> Result<Self, String> {
         let mut plain = live::PlainDisplay::new(
             &config.provider_name,
             &config.model,
@@ -393,16 +404,20 @@ impl EmbeddedOwner {
                 logging,
             ),
         };
-        // Unix registries are instance-local. A second factory invocation
-        // would silently reopen admission after process shutdown.
-        #[cfg(unix)]
-        {
-            static CLAIMED: AtomicBool = AtomicBool::new(false);
-            if CLAIMED.swap(true, Ordering::SeqCst) {
-                return Err("embedded process owner already claimed".into());
+        let executor = if shell {
+            // Unix registries are instance-local. A second factory invocation
+            // would silently reopen admission after process shutdown.
+            #[cfg(unix)]
+            {
+                static CLAIMED: AtomicBool = AtomicBool::new(false);
+                if CLAIMED.swap(true, Ordering::SeqCst) {
+                    return Err("embedded process owner already claimed".into());
+                }
             }
-        }
-        let executor = platform_executor()?;
+            Some(platform_executor()?)
+        } else {
+            None
+        };
         Ok(Self {
             executor,
             driver,
@@ -483,16 +498,18 @@ impl EmbeddedOwner {
     ) -> Completion {
         self.diagnostics = sink;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let attached: Arc<dyn ShellExecutor> = self.executor.clone();
-            self.driver
-                .attach_shell_executor(attached)
-                .map_err(|_| "embedded shell executor attachment refused")?;
-            self.attached = true;
-            #[cfg(test)]
-            assert!(self
-                .driver
-                .test_session()
-                .attached_to(&(self.executor.clone() as Arc<dyn ShellExecutor>)));
+            if let Some(executor) = &self.executor {
+                let attached: Arc<dyn ShellExecutor> = executor.clone();
+                self.driver
+                    .attach_shell_executor(attached)
+                    .map_err(|_| "embedded shell executor attachment refused")?;
+                self.attached = true;
+                #[cfg(test)]
+                assert!(self
+                    .driver
+                    .test_session()
+                    .attached_to(&(executor.clone() as Arc<dyn ShellExecutor>)));
+            }
             operation(&mut self)
         }));
         if self.report {
@@ -551,9 +568,11 @@ impl EmbeddedOwner {
         }
         let mut fresh = Driver::new_embedded(config, store, prompt, gev_ai::context::HostPromptKind::Cli, logging);
         fresh.attach_exec_scope(scope).map_err(|e| e.to_string())?;
-        fresh
-            .attach_shell_executor(self.executor.clone())
-            .map_err(|e| e.to_string())?;
+        if let Some(executor) = &self.executor {
+            fresh
+                .attach_shell_executor(executor.clone())
+                .map_err(|e| e.to_string())?;
+        }
         self.driver.seal_recording();
         self.driver = fresh;
         self.retiring = false;
@@ -642,23 +661,30 @@ impl EmbeddedOwner {
     }
 
     pub(crate) fn resources(&self) -> Vec<ResourceStatus> {
-        self.executor.resources()
+        self.executor
+            .as_ref()
+            .map_or_else(Vec::new, |executor| executor.resources())
     }
 
     fn failures(&self) -> Vec<gev_ai::exec::ExecutorFailure> {
-        gev_ai::exec::executor_failures(&(self.executor.clone() as Arc<dyn ShellExecutor>))
+        self.executor.as_ref().map_or_else(Vec::new, |executor| {
+            gev_ai::exec::executor_failures(&(executor.clone() as Arc<dyn ShellExecutor>))
+        })
     }
 
     pub(crate) fn pending_deposit_authorities(&self) -> Result<usize, String> {
-        self.executor.pending_deposit_authorities()
+        match &self.executor {
+            Some(executor) => executor.pending_deposit_authorities(),
+            None => Ok(0),
+        }
     }
 }
 
-/// Reusable process owner for the continuous-chat loop (`--longer` and
-/// `gev session resume`). One owner, one executor and one Session span
-/// every turn; only the final `finish` shuts the executor down and seals
-/// recording. Per-turn output is written synchronously so prompts follow
-/// each turn's rendered summary.
+/// Reusable process owner for the continuous-chat loop (`gev pro` and
+/// `gev session resume`). One owner, one Session and (when shell is
+/// enabled) one executor span every turn; only the final `finish` shuts
+/// the executor down and seals recording. Per-turn output is written
+/// synchronously so prompts follow each turn's rendered summary.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct ShellChat {
     owner: EmbeddedOwner,
@@ -689,6 +715,7 @@ impl ShellChat {
         store: Option<crate::Store>,
         prompt: &str,
         logging: Setting,
+        shell: bool,
         scope: Option<ExecScope>,
         schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
         quiet: bool,
@@ -703,17 +730,21 @@ impl ShellChat {
         let context_management = config.context_management.is_enabled();
         let collapse_trigger_percent = config.collapse_trigger_percent;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
-        let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
+        let mut owner = EmbeddedOwner::bind_session_with_shell(
+            session, config, store, prompt, logging, shell,
+        )?;
         owner.driver.enable_embedded_cli_edits();
         owner.report = true;
         owner.quiet = quiet;
         owner.diagnostics = None;
         owner.live = None;
-        let attached: Arc<dyn ShellExecutor> = owner.executor.clone();
-        owner
-            .driver
-            .attach_shell_executor(attached)
-            .map_err(|_| "embedded shell executor attachment refused".to_string())?;
+        if let Some(executor) = &owner.executor {
+            let attached: Arc<dyn ShellExecutor> = executor.clone();
+            owner
+                .driver
+                .attach_shell_executor(attached)
+                .map_err(|_| "embedded shell executor attachment refused".to_string())?;
+        }
         owner.attached = true;
         if let Some(scope) = scope {
             owner
@@ -892,7 +923,7 @@ pub(crate) mod tests {
                 vec![],
             );
             owner.driver.attach_exec_scope(scope.clone()).unwrap();
-            let pinned = Arc::downgrade(&owner.executor);
+            let pinned = Arc::downgrade(owner.executor.as_ref().unwrap());
             let mut previous: Option<gev_ai::session::ExecutionHold> = None;
             for round in 0..2 {
                 let (release, gate) = std::sync::mpsc::channel();
@@ -956,7 +987,7 @@ pub(crate) mod tests {
                         .replace(cfg.clone(), store.clone(), "", scope.clone(), Setting::Off)
                         .unwrap();
                 }
-                assert!(Arc::ptr_eq(&owner.executor, &pinned.upgrade().unwrap()));
+                assert!(Arc::ptr_eq(owner.executor.as_ref().unwrap(), &pinned.upgrade().unwrap()));
             }
             Ok(())
         })
@@ -977,7 +1008,7 @@ pub(crate) mod tests {
                 assert!(owner.resources().is_empty());
                 assert_eq!(owner.pending_deposit_authorities(), Ok(0));
                 let old = owner.driver.turn_id();
-                let executor = Arc::downgrade(&owner.executor);
+                let executor = Arc::downgrade(owner.executor.as_ref().unwrap());
                 owner.retire(true);
                 let epoch = owner.generation;
                 owner.retire(true);
@@ -995,12 +1026,12 @@ pub(crate) mod tests {
                 );
                 owner.replace(AiConfig::default(), None, "", scope, Setting::Off).unwrap();
                 assert_ne!(owner.driver.turn_id(), old);
-                assert!(Arc::ptr_eq(&owner.executor, &executor.upgrade().unwrap()));
+                assert!(Arc::ptr_eq(owner.executor.as_ref().unwrap(), &executor.upgrade().unwrap()));
                 assert!(!owner.cancel_execution(epoch, gev_ai::exec::ExecutionId(1)));
                 assert!(owner
                     .driver
                     .test_session()
-                    .attached_to(&(owner.executor.clone() as Arc<dyn ShellExecutor>)));
+                    .attached_to(&(owner.executor.clone().unwrap() as Arc<dyn ShellExecutor>)));
                 completed = true;
                 Ok(())
             },

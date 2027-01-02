@@ -2500,7 +2500,7 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
     assert_eq!(stub.dropped(), 0);
 }
 
-// ---- Session list/resume/delete + --longer -------------------------------
+// ---- Session list/resume/delete + gev pro --------------------------------
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn write_session_meta(
@@ -2885,42 +2885,37 @@ fn resume_and_delete_refuse_a_locked_session_then_delete_removes_it() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
-fn longer_usage_errors_and_piped_stdin_exit_two_without_requests() {
-    use std::process::Stdio;
+fn longer_is_removed_with_pro_hint_and_quoted_pro_question_still_asks() {
     let stub = start_stub(REPLY);
-    let home = stored_home("longer-usage", &stub);
-    let mut child = home
-        .command(&["--longer", "question"], &[])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"piped document\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("--longer"), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "");
+    let home = stored_home("pro-routing", &stub);
+    // `pro` is a subcommand only as the first argument: a quoted question
+    // starting with "pro" remains an ordinary one-shot ask.
+    let output = home.run(&["pro tips for rust"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("pro tips for rust"), "{}", bodies[0]);
 
+    // `--longer` is removed; every position errors with a pointer to `gev pro`
+    // before any request is sent.
     for args in [
+        &["--longer", "question"][..],
+        &["question", "--longer"][..],
         &["-c", "instruction", "--longer"][..],
         &["--longer", "-c", "instruction"][..],
-        &["--longer", "--session", "new", "question"][..],
-        &["--longer", "--detach", "question"][..],
-        &["--longer", "--backend", "daemon", "question"][..],
         &["--longer"][..],
     ] {
         let output = home.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
-        assert!(stderr(&output).contains("--longer") || stderr(&output).contains("-c"), "{args:?}: {}", stderr(&output));
+        let err = stderr(&output);
+        assert!(
+            err.contains("--longer") && err.contains("gev pro"),
+            "{args:?}: {err}"
+        );
         assert_eq!(stdout(&output), "", "{args:?}");
     }
-    assert!(stub.heads().is_empty(), "usage errors send nothing");
+    assert_eq!(stub.bodies().len(), 1, "usage errors send nothing");
     assert_eq!(stub.dropped(), 0);
 }
 

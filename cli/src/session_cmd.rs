@@ -342,40 +342,23 @@ fn session_resume(args: &[String]) -> i32 {
 
     let interrupt = chat::LoopInterrupt::install();
     let latch = interrupt.latch();
-    let code = if shell {
-        let read = || chat::read_terminal_line("> ", latch);
-        chat::run_shell_loop(
-            Some(session),
-            prepared.config.clone(),
-            prepared.store.clone(),
-            CLI_SYSTEM_PROMPT,
-            Setting::Off,
-            scope,
-            schedule,
-            None,
-            None,
-            false,
-            false,
-            latch,
-            read,
-        )
-    } else {
-        let read = || chat::read_terminal_line("> ", latch);
-        chat::run_plain_loop(
-            Some(session),
-            prepared.config.clone(),
-            prepared.store.clone(),
-            CLI_SYSTEM_PROMPT,
-            Setting::Off,
-            schedule,
-            None,
-            None,
-            false,
-            false,
-            latch,
-            read,
-        )
-    };
+    let read = || chat::read_terminal_line("> ", latch);
+    let code = chat::run_shell_loop(
+        Some(session),
+        prepared.config.clone(),
+        prepared.store.clone(),
+        CLI_SYSTEM_PROMPT,
+        Setting::Off,
+        shell,
+        scope,
+        schedule,
+        None,
+        None,
+        false,
+        false,
+        latch,
+        read,
+    );
     if let Some(logger) = logger {
         logger.session_end();
     }

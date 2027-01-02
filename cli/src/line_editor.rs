@@ -1,4 +1,4 @@
-//! Inline multiline line editor for the `--longer` / `session resume` prompt.
+//! Inline multiline line editor for the `gev pro` / `session resume` prompt.
 //!
 //! The editing core — [`Buffer`], [`Action`], [`action_for_key`], [`apply`],
 //! the display [`layout`] and the [`VtInput`] byte decoder — is pure and

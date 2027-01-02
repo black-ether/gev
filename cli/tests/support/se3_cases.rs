@@ -113,11 +113,11 @@ fn scope() -> ExecScope {
 fn probe(owner: &EmbeddedOwner) -> impl Probe + Send + 'static {
     #[cfg(unix)]
     {
-        owner.executor.registry().shutdown_probe()
+        owner.executor.as_ref().unwrap().registry().shutdown_probe()
     }
     #[cfg(windows)]
     {
-        owner.executor.shutdown_probe()
+        owner.executor.as_ref().unwrap().shutdown_probe()
     }
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
             owner.driver.set_recording_fault(fault);
         }
     }
-    let executor = owner.executor.clone();
+    let executor = owner.executor.clone().unwrap();
     let core = probe(&owner);
     if case == "partial" {
         // Losing the only watch leaves a B2 root on this exact Arc. The

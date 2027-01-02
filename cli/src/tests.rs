@@ -364,9 +364,9 @@ fn ask_flags_lead_and_the_question_follows() {
     let parsed = parse_ask_args(&tokens(&["--raw", "--log", "hello"])).unwrap();
     assert!(parsed.raw && parsed.log);
 
-    // --quiet leads and combines with -a/--longer.
-    let parsed = parse_ask_args(&tokens(&["--quiet", "-a", "--longer", "hello"])).unwrap();
-    assert!(parsed.quiet && parsed.shell == Some(true) && parsed.longer);
+    // --quiet leads and combines with -a.
+    let parsed = parse_ask_args(&tokens(&["--quiet", "-a", "hello"])).unwrap();
+    assert!(parsed.quiet && parsed.shell == Some(true));
 
     // The profile-default overrides parse too.
     let parsed = parse_ask_args(&tokens(&["--markdown", "--no-quiet", "--no-log", "hello"])).unwrap();
@@ -1515,8 +1515,8 @@ fn main_help_is_the_one_screen_layout() {
     }
     assert_eq!(
         main.lines().filter(|line| line.starts_with("    ")).count(),
-        17,
-        "the main page lists 17 items: {main}"
+        18,
+        "the main page lists 18 items: {main}"
     );
     for item in [
         "gev \"question\"",
@@ -1524,7 +1524,8 @@ fn main_help_is_the_one_screen_layout() {
         "gev -c \"instruction\"",
         "gev --file <path> \"…\"",
         "… | gev \"question\"",
-        "gev \"question\" --longer",
+        "gev pro",
+        "gev pro \"task\"",
         "gev open <path>",
         "gev new <path>",
         "gev model",
@@ -1584,7 +1585,8 @@ fn advanced_help_groups_the_moved_machinery() {
         assert!(all.contains(&format!("\n{header}\n")), "missing {header}: {all}");
     }
     for item in [
-        "gev \"question\" --longer",
+        "gev pro",
+        "gev pro \"task\"",
         "gev session list",
         "gev session resume <id>",
         "gev session delete <id>",
@@ -4871,27 +4873,74 @@ auth = \"none\"
     );
 }
 
-// ---- Session list/resume/delete + --longer -------------------------------
+// ---- Session list/resume/delete + gev pro --------------------------------
 
 #[test]
-fn longer_flag_parses_and_rejects_incompatible_forms() {
-    let parsed = parse_ask_args(&tokens(&["--longer", "hello"])).unwrap();
-    assert!(parsed.longer);
-    assert_eq!(parsed.question_tokens.as_deref(), Some(&["hello".to_string()][..]));
-    let parsed = parse_ask_args(&tokens(&["-a", "--longer", "task"])).unwrap();
-    assert!(parsed.shell == Some(true) && parsed.longer);
-    assert!(parse_ask_args(&tokens(&["task", "--longer"])).is_err());
+fn pro_parses_prompt_selection_and_rejects_unknown_flags() {
+    // `gev pro` alone has no initial turn.
+    let parsed = parse_pro_args(&tokens(&[])).unwrap();
+    assert!(parsed.question.is_none());
+    assert!(parsed.selection.provider.is_none());
+    assert!(parsed.selection.model.is_none());
+    assert!(parsed.selection.profile.is_none());
 
+    // `gev pro "task"` starts turn 1 with that prompt.
+    let parsed = parse_pro_args(&tokens(&["task"])).unwrap();
+    assert_eq!(parsed.question.as_deref(), Some("task"));
+    // Bare multi-token pro args join into one prompt, like an ask question.
+    let parsed = parse_pro_args(&tokens(&["fix", "the", "tests"])).unwrap();
+    assert_eq!(parsed.question.as_deref(), Some("fix the tests"));
+
+    // Selection flags work as they do for asks.
+    let parsed = parse_pro_args(&tokens(&["--profile", "x"])).unwrap();
+    assert_eq!(parsed.selection.profile.as_deref(), Some("x"));
+    assert!(parsed.question.is_none());
+    let parsed = parse_pro_args(&tokens(&[
+        "--provider", "Beta", "--model", "stub/beta-9", "task",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.selection.provider.as_deref(), Some("Beta"));
+    assert_eq!(parsed.selection.model.as_deref(), Some("stub/beta-9"));
+    assert_eq!(parsed.question.as_deref(), Some("task"));
+
+    // Unknown flags after pro are usage errors, never prompt text.
+    assert!(matches!(
+        parse_pro_args(&tokens(&["--bogus", "task"])),
+        Err(AskParseError::UnknownFlag(_))
+    ));
+    assert!(matches!(
+        parse_pro_args(&tokens(&["-task"])),
+        Err(AskParseError::UnknownFlag(_))
+    ));
+    assert!(matches!(
+        parse_pro_args(&tokens(&["--session", "new", "task"])),
+        Err(AskParseError::NotWithPro("--session"))
+    ));
+    // Existing `--` convention permits a single-dash prompt after it.
+    let parsed = parse_pro_args(&tokens(&["--", "-task"])).unwrap();
+    assert_eq!(parsed.question.as_deref(), Some("-task"));
+}
+
+#[test]
+fn longer_is_removed_and_points_at_pro() {
+    for args in [
+        &["--longer", "hello"][..],
+        &["hello", "--longer"][..],
+        &["--longer"][..],
+    ] {
+        let err = parse_ask_args(&tokens(args)).err().unwrap();
+        let text = err.render();
+        assert!(
+            text.contains("--longer") && text.contains("gev pro"),
+            "{args:?}: {text}"
+        );
+    }
+    let err = parse_pro_args(&tokens(&["--longer"])).err().unwrap();
+    assert!(err.render().contains("gev pro"), "{}", err.render());
     assert_eq!(run(&tokens(&["-c", "instruction", "--longer"])), 2);
     assert_eq!(run(&tokens(&["--longer", "-c", "instruction"])), 2);
-    assert_eq!(run(&tokens(&["--longer", "--session", "new", "q"])), 2);
-    assert_eq!(run(&tokens(&["--longer", "--detach", "q"])), 2);
-    assert_eq!(run(&tokens(&["--longer", "--backend", "daemon", "q"])), 2);
-    assert_eq!(run(&tokens(&["--longer"])), 2);
-    assert_eq!(
-        run_with_stdin(&tokens(&["--longer", "question"]), Some("piped document")),
-        2
-    );
+    assert_eq!(run(&tokens(&["--longer", "hello"])), 2);
+    assert_eq!(run(&tokens(&["hello", "--longer"])), 2);
 
     assert_eq!(run(&tokens(&["session"])), 2);
     assert_eq!(run(&tokens(&["session", "bogus"])), 2);
@@ -4901,18 +4950,118 @@ fn longer_flag_parses_and_rejects_incompatible_forms() {
 }
 
 #[test]
-fn help_advertises_sessions_and_longer() {
+fn help_advertises_sessions_and_pro() {
     let main = help::render(Page::Main, false);
     let all = help::render(Page::All, false);
-    assert!(main.contains("--longer"), "{main}");
-    assert!(all.contains("--longer"), "{all}");
+    assert!(main.contains("gev pro"), "{main}");
+    assert!(main.contains("gev pro \"task\""), "{main}");
+    assert!(all.contains("gev pro"), "{all}");
+    assert!(all.contains("gev pro \"task\""), "{all}");
+    assert!(!main.contains("--longer"), "{main}");
+    assert!(!all.contains("--longer"), "{all}");
     assert!(all.contains("gev session list"), "{all}");
     assert!(all.contains("gev session resume <id>"), "{all}");
     assert!(all.contains("gev session delete <id>"), "{all}");
 }
 
 #[test]
-fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() {
+fn pro_without_prompt_records_no_turn_before_first_input() {
+    let _serial = embedded_log_serial();
+    let stub = start_flow_replies(false, vec![FlowReply::Text("first answer")]);
+    let home = FlowHome::new("pro-no-initial");
+    let logs = home.root.join("logs");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "log_dir = {:?}\n[[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\n",
+            logs.to_string_lossy(),
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("plain.toml"),
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
+    )
+    .unwrap();
+    let selection = Selection {
+        profile: Some("plain".to_string()),
+        ..Selection::NONE
+    };
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &selection,
+    )
+    .unwrap();
+    let heads = stub.heads.clone();
+    let mut lines = VecDeque::from(vec!["first question".to_string()]);
+    let latch = AtomicBool::new(false);
+    let mut first_read = true;
+    let read = move || {
+        if first_read {
+            first_read = false;
+            assert!(
+                heads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .all(|head| !head.contains("/chat/completions")),
+                "pro must not create a turn before the first input"
+            );
+        }
+        lines
+            .pop_front()
+            .map(crate::chat::LineRead::Line)
+            .unwrap_or(crate::chat::LineRead::Eof)
+    };
+    let code = crate::chat::run_pro_with_reader(
+        None,
+        prepared,
+        &home.ai(),
+        Some(&home.state()),
+        true,
+        false,
+        false,
+        false,
+        true,
+        &latch,
+        read,
+    );
+    assert_eq!(code, 0);
+
+    let bodies = stub.chat_bodies();
+    assert_eq!(bodies.len(), 1, "only the first submitted line made a turn");
+    let request: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!(bodies[0].contains("first question"));
+    assert!(
+        request["tools"].as_array().is_some_and(|tools| {
+            tools.iter().all(|tool| tool["function"]["name"] != "shell")
+        }),
+        "standing shell opt-out leaves no shell tool advertised: {}",
+        bodies[0]
+    );
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one recorded session for the first turn");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["turns"], 1);
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs[0].join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["turns"], 1);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn pro_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() {
     let _serial = embedded_log_serial();
     let stub = start_flow_replies(
         false,
@@ -4931,9 +5080,8 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
     .unwrap();
     std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
     let mut prompt = ScriptedPrompt::new();
-    // Plain loop explicitly: shell is on by default now, and the
-    // embedded shell owner binds once per process — that bind belongs
-    // to longer_loop_works_with_agent_shell_enabled below.
+    // Shell is disabled for this fixture: the single shell loop still runs,
+    // without an attached executor, so the turn advertises no shell tool.
     let selection = Selection {
         shell: Some(false),
         ..Selection::NONE
@@ -4953,8 +5101,8 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
             .map(crate::chat::LineRead::Line)
             .unwrap_or(crate::chat::LineRead::Eof)
     };
-    let code = crate::chat::run_ask_longer_with_reader(
-        &Turn::bare("first question"),
+    let code = crate::chat::run_pro_with_reader(
+        Some(&Turn::bare("first question")),
         prepared,
         &home.ai(),
         Some(&home.state()),
@@ -5005,7 +5153,7 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
 }
 
 #[test]
-fn longer_loop_works_with_agent_shell_enabled() {
+fn pro_loop_works_with_agent_shell_enabled() {
     let _serial = embedded_log_serial();
     let stub = start_flow_replies(
         false,
@@ -5043,8 +5191,8 @@ fn longer_loop_works_with_agent_shell_enabled() {
             .map(crate::chat::LineRead::Line)
             .unwrap_or(crate::chat::LineRead::Eof)
     };
-    let code = crate::chat::run_ask_longer_with_reader(
-        &Turn::bare("first question"),
+    let code = crate::chat::run_pro_with_reader(
+        Some(&Turn::bare("first question")),
         prepared,
         &home.ai(),
         Some(&home.state()),
@@ -5080,7 +5228,7 @@ fn longer_loop_works_with_agent_shell_enabled() {
 }
 
 #[test]
-fn longer_loop_schedule_advertisement_respects_profile_and_shell_gates() {
+fn pro_loop_schedule_advertisement_respects_profile_and_shell_gates() {
     let _serial = embedded_log_serial();
     for (tag, profile_text, allow_schedule, expected) in [
         (
@@ -5130,8 +5278,8 @@ fn longer_loop_schedule_advertisement_respects_profile_and_shell_gates() {
         )
         .unwrap();
         let latch = AtomicBool::new(false);
-        let code = crate::chat::run_ask_longer_with_reader(
-            &Turn::bare("question"),
+        let code = crate::chat::run_pro_with_reader(
+            Some(&Turn::bare("question")),
             prepared,
             &home.ai(),
             Some(&home.state()),
@@ -5151,6 +5299,10 @@ fn longer_loop_schedule_advertisement_respects_profile_and_shell_gates() {
             tools.iter().any(|tool| tool["function"]["name"] == "schedule")
         });
         assert_eq!(has_schedule, expected, "{tag}: {}", bodies[0]);
+        let has_shell = request["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| tool["function"]["name"] == "shell")
+        });
+        assert!(!has_shell, "{tag}: profile shell opt-out respected: {}", bodies[0]);
         assert_eq!(stub.dropped(), 0, "{tag}");
     }
 }

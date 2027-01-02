@@ -26,7 +26,6 @@ pub(super) struct AskSpec {
     pub(super) selection: Selection,
     pub(super) log: bool,
     pub(super) no_log: bool,
-    pub(super) longer: bool,
     /// `--raw`: print committed answers unrendered.
     pub(super) raw: bool,
     /// `--markdown`: force markdown rendering over a profile's off default.
@@ -47,6 +46,58 @@ pub(super) struct AskSpec {
     /// a daemon-owned execution that survives this
     /// client disconnecting.
     pub(super) detach: bool,
+}
+
+/// `gev pro`: one continuous agent session over the ordinary embedded
+/// preparation, optionally started with a first prompt (turn 1).
+pub(super) struct ProSpec {
+    pub(super) question: Option<String>,
+    pub(super) selection: Selection,
+    pub(super) log: bool,
+    pub(super) no_log: bool,
+    pub(super) raw: bool,
+    pub(super) markdown: bool,
+    pub(super) quiet: bool,
+    pub(super) no_quiet: bool,
+    pub(super) sfx: Option<bool>,
+}
+
+pub(super) fn pro(spec: &ProSpec) -> i32 {
+    let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
+        eprintln!(
+            "gev: no configuration directory could be resolved (no home \
+             directory), so no provider configuration can be loaded"
+        );
+        return 1;
+    };
+    let state_path: Option<PathBuf> =
+        gev_ai::paths::config_file_path_with(&env_get, "state.toml");
+    let mut prompt = TerminalPrompt::new();
+    let mut prepared = match prepare_for_backend(
+        &mut prompt,
+        &ai_path,
+        state_path.as_deref(),
+        &spec.selection,
+    ) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
+    crate::prepare::apply_sfx(&mut prepared, spec.sfx, &ai_path);
+    let raw = !effective_markdown(spec.markdown, spec.raw, prepared.config.markdown);
+    let quiet = effective_quiet(spec.quiet, spec.no_quiet, prepared.config.quiet);
+    let allow_schedule = spec.selection.shell != Some(false);
+    let initial = spec.question.as_deref().map(Turn::bare);
+    crate::chat::run_pro(
+        initial.as_ref(),
+        prepared,
+        &ai_path,
+        state_path.as_deref(),
+        raw,
+        quiet,
+        spec.log,
+        spec.no_log,
+        allow_schedule,
+    )
 }
 
 pub(super) fn ask(spec: &AskSpec) -> i32 {
@@ -130,7 +181,6 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             prepared,
             spec.log,
             spec.no_log,
-            spec.longer,
             raw,
             quiet,
             spec.sfx,

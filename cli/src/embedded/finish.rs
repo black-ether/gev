@@ -106,14 +106,17 @@ impl EmbeddedOwner {
         health.uncertain = retired.is_err() || self.driver.active_turn();
         let before = clock.elapsed();
         let shutdown = catch_unwind(AssertUnwindSafe(|| {
-            if self.attached {
+            if self.attached && self.executor.is_some() {
                 if let Some(outcome) = self.driver.shutdown(clock.remaining()) {
                     return outcome;
                 }
                 // None proves no delegation, but contradicts installation.
                 health.uncertain = true;
             }
-            self.executor.shutdown(clock.remaining())
+            match &self.executor {
+                Some(executor) => executor.shutdown(clock.remaining()),
+                None => gev_ai::exec::ShutdownOutcome::Drained,
+            }
         }));
         let registry = clock.elapsed().saturating_sub(before);
         match shutdown {

@@ -335,6 +335,7 @@ fn run_invocation(
         Some("model") => return model(&text_args(&args[1..])),
         Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),
         Some("config") => return config_cmd::config_command_route(&text_args(&args[1..])),
+        Some("pro") => return pro_route(&text_args(&args[1..])),
         Some("ext") => return extensions::run(&args[1..]),
         _ => {}
     }
@@ -375,7 +376,6 @@ struct AskArgs {
     markdown: bool,
     quiet: bool,
     no_quiet: bool,
-    longer: bool,
     sfx: Option<bool>,
     shell: Option<bool>,
     backend: Option<daemon::Backend>,
@@ -401,6 +401,21 @@ struct AskArgs {
     near_miss_bypass: bool,
 }
 
+/// `gev pro` arguments: the continuous agent session over the ordinary
+/// selection, recording, output and shell flags. The optional first prompt
+/// runs as turn 1 before the loop drops to the `> ` prompt.
+struct ProArgs {
+    selection: Selection,
+    log: bool,
+    no_log: bool,
+    raw: bool,
+    markdown: bool,
+    quiet: bool,
+    no_quiet: bool,
+    sfx: Option<bool>,
+    question: Option<String>,
+}
+
 #[derive(Debug)]
 enum AskParseError {
     /// A leading `--` token that is not an ask flag
@@ -423,8 +438,10 @@ enum AskParseError {
     /// A leading `--backend` value that is not
     /// `embedded` or `daemon`.
     InvalidBackend,
-    /// `--longer` combined with an incompatible form.
-    LongerConflict(&'static str),
+    /// The removed `--longer` flag: the error points at `gev pro`.
+    LongerRemoved,
+    /// A flag that belongs to another route and not `gev pro`.
+    NotWithPro(&'static str),
 }
 
 impl AskParseError {
@@ -454,9 +471,13 @@ impl AskParseError {
             AskParseError::InvalidBackend => {
                 "gev: --backend expects embedded or daemon\n".to_string()
             }
-            AskParseError::LongerConflict(conflict) => format!(
-                "gev: --longer cannot be combined with {conflict} — continuous chat is \
-                 available for ordinary embedded asks only (see `gev --help`)\n"
+            AskParseError::LongerRemoved => {
+                "gev: --longer was removed — use `gev pro` for the continuous agent \
+                 session (see `gev --help`)\n"
+                    .to_string()
+            }
+            AskParseError::NotWithPro(flag) => format!(
+                "gev: {flag} does not apply to `gev pro` (see `gev --help`)\n"
             ),
         }
     }
@@ -466,7 +487,6 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
         no_log: false,
-        longer: false,
         raw: false,
         markdown: false,
         quiet: false,
@@ -515,10 +535,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                 parsed.log = false;
                 i += 1;
             }
-            "--longer" => {
-                parsed.longer = true;
-                i += 1;
-            }
+            "--longer" => return Err(AskParseError::LongerRemoved),
             "--raw" => {
                 parsed.raw = true;
                 parsed.markdown = false;
@@ -591,11 +608,78 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             .iter()
             .find(|a| a.starts_with("--") || a.as_str() == "-a")
         {
+            if flag == "--longer" {
+                return Err(AskParseError::LongerRemoved);
+            }
             return Err(AskParseError::FlagInQuestion(flag.clone()));
         }
         parsed.question_tokens = Some(rest.to_vec());
     }
     Ok(parsed)
+}
+
+fn parse_pro_args(args: &[String]) -> Result<ProArgs, AskParseError> {
+    let parsed = parse_ask_args(args)?;
+    if parsed.backend == Some(daemon::Backend::Daemon) {
+        return Err(AskParseError::NotWithPro("--backend daemon"));
+    }
+    if parsed.session.is_some() {
+        return Err(AskParseError::NotWithPro("--session"));
+    }
+    if parsed.detach {
+        return Err(AskParseError::NotWithPro("--detach"));
+    }
+    if parsed.file.is_some() {
+        return Err(AskParseError::NotWithPro("--file"));
+    }
+    if !parsed.near_miss_bypass {
+        if let Some(first) = parsed
+            .question_tokens
+            .as_ref()
+            .and_then(|tokens| tokens.first())
+        {
+            if first.starts_with('-') {
+                return Err(AskParseError::UnknownFlag(first.clone()));
+            }
+        }
+    }
+    Ok(ProArgs {
+        selection: Selection {
+            provider: parsed.provider,
+            model: parsed.model,
+            profile: parsed.profile,
+            shell: parsed.shell,
+        },
+        log: parsed.log,
+        no_log: parsed.no_log,
+        raw: parsed.raw,
+        markdown: parsed.markdown,
+        quiet: parsed.quiet,
+        no_quiet: parsed.no_quiet,
+        sfx: parsed.sfx,
+        question: parsed.question_tokens.map(|tokens| tokens.join(" ")),
+    })
+}
+
+fn pro_route(args: &[String]) -> i32 {
+    let parsed = match parse_pro_args(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprint!("{}", err.render());
+            return 2;
+        }
+    };
+    crate::ask::pro(&crate::ask::ProSpec {
+        question: parsed.question,
+        selection: parsed.selection,
+        log: parsed.log,
+        no_log: parsed.no_log,
+        raw: parsed.raw,
+        markdown: parsed.markdown,
+        quiet: parsed.quiet,
+        no_quiet: parsed.no_quiet,
+        sfx: parsed.sfx,
+    })
 }
 
 /// The ask route: parse, guard, resolve stdin,
@@ -685,28 +769,6 @@ fn ai_route(
         );
         return 2;
     }
-    if parsed.longer {
-        let conflict = if backend == daemon::Backend::Daemon {
-            Some("--backend daemon")
-        } else if parsed.session.is_some() {
-            Some("--session")
-        } else if parsed.detach {
-            Some("--detach")
-        } else {
-            None
-        };
-        if let Some(conflict) = conflict {
-            eprintln!(
-                "gev: --longer cannot be combined with {conflict} — continuous chat \
-                 is available for ordinary embedded asks only"
-            );
-            return 2;
-        }
-        if parsed.question_tokens.is_none() {
-            eprintln!("gev: --longer needs a question (see `gev --help`)");
-            return 2;
-        }
-    }
     let needs_daemon = parsed.session.is_some() || parsed.detach;
     let backend = match (needs_daemon, backend, backend_explicit) {
         (true, daemon::Backend::Embedded, true) => {
@@ -746,13 +808,6 @@ fn ai_route(
         Ok(piped) => piped,
         Err(code) => return code,
     };
-    if parsed.longer && piped.is_some() {
-        eprintln!(
-            "gev: --longer needs a terminal stdin — a piped document and the \
-             continuous chat cannot both own stdin (see `gev --help`)"
-        );
-        return 2;
-    }
     let piped = piped.as_deref();
     let piped_text = piped.filter(|text| !text.trim().is_empty());
     if parsed.file.is_some() && piped_text.is_some() {
@@ -788,7 +843,6 @@ fn ai_route(
         },
         log: parsed.log,
         no_log: parsed.no_log,
-        longer: parsed.longer,
         raw: parsed.raw,
         markdown: parsed.markdown,
         quiet: parsed.quiet,

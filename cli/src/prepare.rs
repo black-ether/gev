@@ -356,23 +356,8 @@ pub(super) fn prepare_for_backend(
     })
 }
 
-/// The ordinary embedded ask reaches this boundary after provider setup and
-/// document construction. Only effective SHELL can request a process owner.
-pub(super) fn dispatch_after_prepare(
-    turn: &Turn,
-    mut prepared: PreparedAsk,
-    log: bool,
-    no_log: bool,
-    longer: bool,
-    raw: bool,
-    quiet: bool,
-    sfx: Option<bool>,
-    allow_schedule: bool,
-    ai_path: &Path,
-    state_path: Option<&Path>,
-) -> i32 {
-    use shell_scope::ShellPreparation;
-
+/// Apply `--sfx` / `--no-sfx` to this run and persist the choice.
+pub(super) fn apply_sfx(prepared: &mut PreparedAsk, sfx: Option<bool>, ai_path: &Path) {
     if let Some(on) = sfx {
         prepared.config.sfx = on;
         if let Err(error) = gev_ai::settings::persist_sfx(ai_path, on) {
@@ -382,12 +367,26 @@ pub(super) fn dispatch_after_prepare(
             );
         }
     }
+}
+
+/// The ordinary embedded ask reaches this boundary after provider setup and
+/// document construction. Only effective SHELL can request a process owner.
+pub(super) fn dispatch_after_prepare(
+    turn: &Turn,
+    mut prepared: PreparedAsk,
+    log: bool,
+    no_log: bool,
+    raw: bool,
+    quiet: bool,
+    sfx: Option<bool>,
+    allow_schedule: bool,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) -> i32 {
+    use shell_scope::ShellPreparation;
+
+    apply_sfx(&mut prepared, sfx, ai_path);
     let schedule_enabled = allow_schedule && prepared.config.schedule_tool;
-    if longer {
-        return crate::chat::run_ask_longer(
-            turn, prepared, ai_path, state_path, raw, quiet, log, no_log, allow_schedule,
-        );
-    }
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(

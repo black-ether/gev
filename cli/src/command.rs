@@ -198,7 +198,6 @@ pub(super) struct CommandArgs {
 pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseError>> {
     let mut log = false;
     let mut no_log = false;
-    let mut longer = false;
     let mut has_file = false;
     let mut shell: Option<String> = None;
     let mut selection = Selection::default();
@@ -209,9 +208,6 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
         let arg = args.get(i)?.as_str();
         match arg {
             "-c" => {
-                if longer {
-                    return Some(Err(AskParseError::LongerConflict("-c")));
-                }
                 if has_file {
                     return Some(Err(AskParseError::NotWithCommand("--file")));
                 }
@@ -240,10 +236,7 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
                 log = false;
                 i += 1;
             }
-            "--longer" => {
-                longer = true;
-                i += 1;
-            }
+            "--longer" => return Some(Err(AskParseError::LongerRemoved)),
             "--provider" | "--model" | "--shell" | "--profile" => {
                 let flag: &'static str = match arg {
                     "--provider" => "--provider",
@@ -289,7 +282,7 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
                 j += 1;
             }
             "--longer" => {
-                return Some(Err(AskParseError::LongerConflict("-c")));
+                return Some(Err(AskParseError::LongerRemoved));
             }
             "--provider" | "--model" | "--shell" | "--profile" => {
                 let flag: &'static str = match arg {
