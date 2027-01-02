@@ -382,12 +382,12 @@ pub(super) fn dispatch_after_prepare(
             );
         }
     }
+    let schedule_enabled = allow_schedule && prepared.config.schedule_tool;
     if longer {
         return crate::chat::run_ask_longer(
-            turn, prepared, ai_path, state_path, raw, quiet, log, no_log,
+            turn, prepared, ai_path, state_path, raw, quiet, log, no_log, allow_schedule,
         );
     }
-    let schedule_enabled = allow_schedule && prepared.config.schedule_tool;
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(

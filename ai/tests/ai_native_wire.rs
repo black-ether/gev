@@ -1056,6 +1056,19 @@ fn schedule_schema_and_argument_decoding_are_strict() {
     let declaration = ai::schedule_tool_declaration();
     let function = &declaration["function"];
     assert_eq!(function["name"], "schedule");
+    let description = function["description"].as_str().unwrap();
+    for guidance in [
+        "Use this tool for delayed execution, recurring tasks, periodic monitoring, and work that must continue after the current session or terminal closes.",
+        "Do not implement these tasks using sleep loops, background processes, or external schedulers.",
+        "For immediate work, use shell directly.",
+        "run a shell command for deterministic work, or run an agent prompt when a later turn needs judgment.",
+        "If the requested feedback channel is unavailable, use gev notify and tell the user; do not silently substitute.",
+        "Jobs run detached in the submitting directory without a terminal.",
+        "Agent prompts must be self-contained.",
+        "Agent turns using stored provider keys require an interval with max_runs. Set max_runs to 1 to run once.",
+    ] {
+        assert!(description.contains(guidance), "missing {guidance:?} in {description}");
+    }
     assert_eq!(
         function["parameters"]["properties"]["delay"],
         json!({

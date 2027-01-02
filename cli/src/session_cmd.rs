@@ -333,6 +333,9 @@ fn session_resume(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let schedule_enabled = parsed.selection.shell != Some(false) && prepared.config.schedule_tool;
+    let schedule = schedule_enabled
+        .then(|| crate::daemon::schedule_submitter(&ai_path, &prepared.config, scope.as_ref()));
     install_session_context(&mut session, &prepared);
     let logger = crate::recording::attach_existing(&mut session, &entry.dir);
     print_resume_header(&session, &entry, &prepared);
@@ -348,6 +351,7 @@ fn session_resume(args: &[String]) -> i32 {
             CLI_SYSTEM_PROMPT,
             Setting::Off,
             scope,
+            schedule,
             None,
             None,
             false,
@@ -363,6 +367,7 @@ fn session_resume(args: &[String]) -> i32 {
             prepared.store.clone(),
             CLI_SYSTEM_PROMPT,
             Setting::Off,
+            schedule,
             None,
             None,
             false,

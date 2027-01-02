@@ -120,6 +120,7 @@ pub(crate) fn run_plain_loop(
     store: Option<Store>,
     system_prompt: &str,
     setting: Setting,
+    schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
     announce: Option<&str>,
     initial: Option<ChatTurn>,
     raw: bool,
@@ -151,6 +152,11 @@ pub(crate) fn run_plain_loop(
         ),
     };
     driver.enable_embedded_cli_edits();
+    if let Some(submit) = schedule {
+        driver
+            .attach_schedule_submitter(submit)
+            .expect("inactive chat session");
+    }
     let mut plain_display = PlainDisplay::new(
         &cfg.provider_name,
         &cfg.model,
@@ -266,6 +272,7 @@ pub(crate) fn run_shell_loop(
     system_prompt: &str,
     setting: Setting,
     scope: Option<gev_ai::exec::ExecScope>,
+    schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
     announce: Option<&str>,
     initial: Option<ChatTurn>,
     raw: bool,
@@ -291,6 +298,7 @@ pub(crate) fn run_shell_loop(
         system_prompt,
         setting,
         scope,
+        schedule,
         quiet,
     ) {
         Ok(chat) => chat,
@@ -301,7 +309,7 @@ pub(crate) fn run_shell_loop(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (session, cfg, store, system_prompt, setting, scope, announce, initial, quiet, latch, read);
+        let _ = (session, cfg, store, system_prompt, setting, scope, schedule, announce, initial, quiet, latch, read);
         eprintln!("gev: shell execution is unavailable on this platform");
         return 1;
     }
@@ -345,11 +353,12 @@ pub(crate) fn run_ask_longer(
     quiet: bool,
     log: bool,
     no_log: bool,
+    allow_schedule: bool,
 ) -> i32 {
     let interrupt = LoopInterrupt::install();
     let latch = interrupt.latch();
     run_ask_longer_with_reader(
-        turn, prepared, ai_path, state_path, raw, quiet, log, no_log, latch, || {
+        turn, prepared, ai_path, state_path, raw, quiet, log, no_log, allow_schedule, latch, || {
             read_terminal_line("> ", latch)
         },
     )
@@ -364,6 +373,7 @@ pub(crate) fn run_ask_longer_with_reader(
     quiet: bool,
     log: bool,
     no_log: bool,
+    allow_schedule: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -385,6 +395,8 @@ pub(crate) fn run_ask_longer_with_reader(
             return 1;
         }
     };
+    let schedule = (allow_schedule && cfg.schedule_tool)
+        .then(|| crate::daemon::schedule_submitter(ai_path, &cfg, scope.as_ref()));
     let initial = ChatTurn {
         question: turn.question.clone(),
         first_message: turn.first_message(cfg.context_policy),
@@ -399,6 +411,7 @@ pub(crate) fn run_ask_longer_with_reader(
             CLI_SYSTEM_PROMPT,
             setting,
             scope,
+            schedule,
             Some(&announce),
             Some(initial),
             raw,
@@ -413,6 +426,7 @@ pub(crate) fn run_ask_longer_with_reader(
             prepared.store,
             CLI_SYSTEM_PROMPT,
             setting,
+            schedule,
             Some(&announce),
             Some(initial),
             raw,

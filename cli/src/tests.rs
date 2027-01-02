@@ -4962,6 +4962,7 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
         false,
         false,
         false,
+        false,
         &latch,
         read,
     );
@@ -4992,6 +4993,10 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
     assert_eq!(meta["turns"], 2);
     let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 2);
+    let first_request: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!(first_request["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().all(|tool| tool["function"]["name"] != "schedule")));
     assert!(bodies[0].contains("first question"));
     assert!(bodies[1].contains("first question"));
     assert!(bodies[1].contains("first answer"));
@@ -5047,6 +5052,7 @@ fn longer_loop_works_with_agent_shell_enabled() {
         false,
         false,
         false,
+        true,
         &latch,
         read,
     );
@@ -5054,6 +5060,10 @@ fn longer_loop_works_with_agent_shell_enabled() {
     let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].contains("\"tools\""), "shell advertised: {}", bodies[0]);
+    let first_request: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!(first_request["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "schedule")));
     assert!(bodies[1].contains("first question"));
     assert!(bodies[1].contains("first answer"));
     assert!(bodies[1].contains("second question"));
@@ -5067,6 +5077,82 @@ fn longer_loop_works_with_agent_shell_enabled() {
         serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
     assert_eq!(state["turns"], 2);
     assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn longer_loop_schedule_advertisement_respects_profile_and_shell_gates() {
+    let _serial = embedded_log_serial();
+    for (tag, profile_text, allow_schedule, expected) in [
+        (
+            "longer-schedule-on",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
+            true,
+            true,
+        ),
+        (
+            "longer-schedule-off",
+            "provider = \"Flow Alpha\"\nschedule_tool = false\n[capabilities]\nshell = false\n",
+            true,
+            false,
+        ),
+        (
+            "longer-no-shell",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
+            false,
+            false,
+        ),
+    ] {
+        let stub = start_flow_replies(false, vec![FlowReply::Text("answer")]);
+        let home = FlowHome::new(tag);
+        let logs = home.root.join("logs");
+        std::fs::write(
+            home.ai(),
+            format!(
+                "log_dir = {:?}\n[[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\n",
+                logs.to_string_lossy(),
+                stub.base_url
+            ),
+        )
+        .unwrap();
+        std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+        let profiles = home.ai().parent().unwrap().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(profiles.join("plain.toml"), profile_text).unwrap();
+        let selection = Selection {
+            profile: Some("plain".to_string()),
+            ..Selection::NONE
+        };
+        let prepared = prepare_for_backend(
+            &mut ScriptedPrompt::new(),
+            &home.ai(),
+            Some(&home.state()),
+            &selection,
+        )
+        .unwrap();
+        let latch = AtomicBool::new(false);
+        let code = crate::chat::run_ask_longer_with_reader(
+            &Turn::bare("question"),
+            prepared,
+            &home.ai(),
+            Some(&home.state()),
+            true,
+            false,
+            false,
+            false,
+            allow_schedule,
+            &latch,
+            || crate::chat::LineRead::Eof,
+        );
+        assert_eq!(code, 0, "{tag}");
+        let bodies = stub.chat_bodies();
+        assert_eq!(bodies.len(), 1, "{tag}");
+        let request: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let has_schedule = request["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| tool["function"]["name"] == "schedule")
+        });
+        assert_eq!(has_schedule, expected, "{tag}: {}", bodies[0]);
+        assert_eq!(stub.dropped(), 0, "{tag}");
+    }
 }
 
 #[test]

@@ -2661,6 +2661,70 @@ fn resume_with_agent_flag_uses_the_shell_loop_and_saves_state() {
     assert_eq!(stub.dropped(), 0);
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_advertises_schedule_unless_profile_disables_or_no_shell() {
+    use std::process::Stdio;
+    let stub = shell_stub(vec![sse_reply(REPLY); 6]);
+    let home = stored_home("schedule-resume", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("no-schedule.toml"),
+        "provider = \"Cli Alpha\"\nschedule_tool = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("shell-off.toml"),
+        "provider = \"Cli Alpha\"\n[capabilities]\nshell = false\n",
+    )
+    .unwrap();
+
+    let run_resume = |flags: &[&str]| {
+        let mut args = vec!["session", "resume", "1"];
+        args.extend_from_slice(flags);
+        let mut child = home
+            .command(&args, &env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"follow-up question\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let has_schedule = |index: usize| {
+        let body: serde_json::Value = serde_json::from_str(&stub.bodies()[index]).unwrap();
+        body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "schedule"))
+    };
+
+    let seed = home.run_with_env(&["--log", "Seed question"], &env);
+    assert_eq!(seed.status.code(), Some(0), "{}", stderr(&seed));
+    assert_eq!(stdout(&seed), format!("{REPLY}\n"));
+    for (index, flags, expected) in [
+        (1, &[][..], true),
+        (2, &["-a"][..], true),
+        (3, &["--profile", "shell-off"][..], true),
+        (4, &["--no-shell"][..], false),
+        (5, &["--profile", "no-schedule"][..], false),
+    ] {
+        let output = run_resume(flags);
+        assert_eq!(output.status.code(), Some(0), "resume {flags:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n{REPLY}\n"));
+        assert_eq!(has_schedule(index), expected, "resume {flags:?}");
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
 #[test]
 fn temperature_profile_reaches_request_and_default_omits_field() {
     let stub = start_stub(REPLY);

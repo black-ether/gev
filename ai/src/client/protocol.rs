@@ -131,7 +131,13 @@ fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
         "type": "function",
         "function": {
             "name": SCHEDULE_TOOL_NAME,
-            "description": "Schedule a tada sound after a delay or at a repeating interval in seconds.",
+            "description": concat!(
+                "Use this tool for delayed execution, recurring tasks, periodic monitoring, and work that must continue after the current session or terminal closes. ",
+                "Do not implement these tasks using sleep loops, background processes, or external schedulers. ",
+                "Actions: notify the user. ",
+                "If the requested feedback channel is unavailable, use gev notify and tell the user; do not silently substitute. ",
+                "Jobs run detached in the submitting directory without a terminal."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -154,11 +160,14 @@ fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
     if let Some(dialect) = dialect {
         let function = &mut declaration["function"];
         function["description"] = format!(concat!(
-            "Schedule a tada sound, a {} command, or an agent turn with a delay or repeating interval in seconds. ",
-            "Use command for deterministic work and prompt when a later turn needs judgment. ",
-            "Jobs run detached in the submitting directory with no terminal. Agent prompts must be self-contained. ",
-            "Agent turns using stored provider keys require an interval with max_runs. Set max_runs to 1 to run once. ",
-            "Use gev notify to request a desktop notification."
+            "Use this tool for delayed execution, recurring tasks, periodic monitoring, and work that must continue after the current session or terminal closes. ",
+            "Do not implement these tasks using sleep loops, background processes, or external schedulers. ",
+            "For immediate work, use shell directly. ",
+            "Actions: notify the user, run a {} command for deterministic work, or run an agent prompt when a later turn needs judgment. ",
+            "If the requested feedback channel is unavailable, use gev notify and tell the user; do not silently substitute. ",
+            "Jobs run detached in the submitting directory without a terminal. ",
+            "Agent prompts must be self-contained. ",
+            "Agent turns using stored provider keys require an interval with max_runs. Set max_runs to 1 to run once."
         ), dialect).into();
         let parameters = &mut function["parameters"];
         parameters["properties"]["command"] = serde_json::json!({

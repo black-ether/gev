@@ -690,6 +690,7 @@ impl ShellChat {
         prompt: &str,
         logging: Setting,
         scope: Option<ExecScope>,
+        schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
         quiet: bool,
     ) -> Result<Self, String> {
         let provider = config.provider_name.clone();
@@ -719,6 +720,12 @@ impl ShellChat {
                 .driver
                 .attach_exec_scope(scope)
                 .map_err(|_| "embedded shell scope attachment refused".to_string())?;
+        }
+        if let Some(submit) = schedule {
+            owner
+                .driver
+                .attach_schedule_submitter(submit)
+                .map_err(|_| "schedule submitter attachment refused".to_string())?;
         }
         Ok(Self {
             owner,
