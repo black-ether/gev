@@ -6,9 +6,18 @@ When explicitly instructed to follow Flowork, read `docs/Flowork.md` and follow 
 
 ## References
 
+- `docs/Flowork.md` — opt-in task management protocol.
 - `MAP.md` — repository navigation.
 - `docs/ENGINEERING.md` — engineering invariants.
-- `docs/Flowork.md` — opt-in task management protocol.
+ENGINEERING.md: big file, read only relevant section(s):
+- credentials/providers/config → Security
+- daemon/jobs/recording/state → Persistence
+- tools/prompts/context/trim → AI contracts
+- shell/edit execution → Shell execution
+- tests/CI/Windows → Windows & testing
+- CLI routing/output → Product invariants
+- editor/documents/delegation/stdin → Documents & subprocesses
+- daemon jobs/recording/edit → no section yet, rely on task record/design doc
 
 Consult only references and sections relevant to the task.
 
