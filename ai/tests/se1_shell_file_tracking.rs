@@ -179,6 +179,65 @@ fn file_tracking_closes_and_reopens_at_edit_barriers() {
 }
 
 #[test]
+fn inspect_drains_prior_shell_and_records_no_file_event() {
+    let repo = TempDir::new("inspect-barrier");
+    let file = repo.0.path().join("range.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let tmp = TempDir::new("inspect-barrier-config");
+    let mut inspect = native_call(
+        1,
+        "inspect",
+        r#"{"op":"inspect","source":{"path":"range.txt","start":1,"end":1,"first":"settled","last":"settled"}}"#,
+    );
+    inspect["function"]["name"] = "edit".into();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                native_call(0, "before-inspect", r#"{"command":"before"}"#),
+                inspect,
+                native_call(2, "after-inspect", r#"{"command":"after"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let logger = make_logger(&tmp);
+    let before = file.clone();
+    let after = file.clone();
+    let executor = Arc::new(FileTrackingExecutor::new(vec![
+        Box::new(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            std::fs::write(before, "settled\n").unwrap();
+        }),
+        Box::new(move || {
+            std::fs::write(after, "after\n").unwrap();
+        }),
+    ]));
+    let mut session = shell_session(
+        &cfg, scope(&repo, shell_file(&tmp)), Some(logger.clone()), Some(executor),
+    );
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "after\n");
+    assert!(!outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::FileChanges { source: gev_ai::session::FileChangeSource::DirectEdit, .. }
+    )));
+
+    let rows = events(&logger);
+    assert!(events_of(&rows, "edit_applied").is_empty());
+    let results = events_of(&rows, "native_result");
+    let result_ids: Vec<_> = results.iter().map(|row| row["provider_call_id"].as_str().unwrap()).collect();
+    assert_eq!(result_ids, ["before-inspect", "inspect", "after-inspect"]);
+    assert_eq!(results[1]["status"], "succeeded");
+    let digest = gev_ai::ailog::sha256_hex(b"settled\n");
+    assert_eq!(results[1]["range_edit"]["result"]["fingerprint"], format!("rf1.1.{}", &digest[..32]));
+}
+
+#[test]
 fn snapshot_failure_disables_only_its_shell_segment() {
     if !git_available() {
         return;

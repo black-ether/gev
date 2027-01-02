@@ -348,14 +348,19 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             .iter()
             .find(|tool| tool["function"]["name"] == "edit")
             .unwrap();
-        assert!(edit["function"]["description"].as_str().unwrap().contains(
-            "check that it is the code you meant before copying old from it",
-        ));
+        let description = edit["function"]["description"].as_str().unwrap();
+        assert!(description.contains("check any closest block before copying old from it"));
+        assert!(description.contains("Use move only within one file."));
+        assert!(description.contains("call copy and wait for success, then call delete on the original source range with its original fingerprint"));
         assert!(edit["function"]["description"].as_str().unwrap().contains(
             r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#,
         ));
         let parameters = &edit["function"]["parameters"];
-        assert_eq!(parameters["required"], serde_json::json!(["path", "edits"]));
+        assert!(parameters.get("required").is_none());
+        assert_eq!(
+            parameters["properties"]["op"]["enum"],
+            serde_json::json!(["replace", "inspect", "move", "copy", "delete", "replace_range"]),
+        );
         assert_eq!(parameters["additionalProperties"], false);
         assert_eq!(parameters["properties"]["edits"]["minItems"], 1);
         assert_eq!(parameters["properties"]["edits"]["maxItems"], 32);
@@ -387,6 +392,120 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             assert_edit_sidecar(dir, b"before\r\n", b"after\r\n");
         }
         assert_eq!(stub.dropped(), 0);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
+    use serde_json::{json, Value};
+
+    fn edit(index: usize, id: &str, arguments: Value) -> Value {
+        let mut call = shell_call(index, id, &arguments.to_string());
+        call["function"]["name"] = "edit".into();
+        call
+    }
+
+    let bytes = b"A\r\nB\n";
+    let proof = format!("rf1.2.{}", &gev_ai::ailog::sha256_hex(bytes)[..32]);
+    let source = |start, end| json!({"path":"range.txt", "start":start, "end":end, "fingerprint":proof});
+    let boundary = |first, last| json!({
+        "op":"inspect", "source":{"path":"range.txt","start":2,"end":3,"first":first,"last":last}
+    });
+    let stub = shell_stub(vec![
+        native_shell_reply(&[
+            edit(0, "wrong-first", boundary("wrong", "B")),
+            edit(1, "wrong-last", boundary("A", "wrong")),
+            edit(2, "wrong-both", boundary("wrong", "wrong")),
+            edit(3, "inspect", boundary("A", "B")),
+        ]),
+        native_shell_reply(&[
+            edit(0, "move", json!({"op":"move", "source":source(2, 3),
+                "destination":{"path":"range.txt", "before":1, "anchor":"head"}})),
+            edit(1, "copy", json!({"op":"copy", "source":source(1, 2),
+                "destination":{"path":"./range.txt", "before":4, "anchor":"end"}})),
+            edit(2, "stale", json!({"op":"delete", "source":source(40, 41)})),
+        ]),
+        sse_reply(REPLY),
+    ]);
+    let home = shell_home(&stub);
+    let logs = home.root.join("range-edit-logs");
+    let file = home.root.join("work/range.txt");
+    let before = b"head\r\nA\r\nB\nend";
+    let moved = b"A\r\nB\nhead\r\nend";
+    let copied = b"A\r\nB\nhead\r\nA\r\nB\nend";
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, before).unwrap();
+    let output = shell_command(&home, &["--no-shell", "question"], &[("GEV_AI_LOG_DIR", logs.as_path())])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(std::fs::read(file).unwrap(), copied);
+    assert_eq!(stub.dropped(), 0);
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 3);
+    let follow: Value = serde_json::from_str(&bodies[2]).unwrap();
+    let result = |id: &str| {
+        follow["messages"].as_array().unwrap().iter()
+            .find(|row| row["tool_call_id"] == id).unwrap()["content"].as_str().unwrap()
+    };
+    for (id, first, last) in [
+        ("wrong-first", true, false), ("wrong-last", false, true), ("wrong-both", true, true),
+    ] {
+        let text = result(id);
+        assert_eq!(text.contains("source.first"), first, "{text}");
+        assert_eq!(text.contains("source.last"), last, "{text}");
+        assert!(text.contains("Current text:") && text.contains("retry inspect") && !text.contains("rf1."), "{text}");
+    }
+    assert!(result("inspect").contains(&proof));
+    assert!(result("inspect").contains("Check the preview before mutating"));
+    assert!(result("move").contains("Result lines 1–2."));
+    assert!(result("copy").contains("Result lines 4–5."));
+    assert!(result("stale").contains("Several blocks match"));
+    assert!(result("stale").contains("call inspect") && !result("stale").contains("rf1."));
+
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let rows: Vec<Value> = std::fs::read_to_string(dirs[0].join("events.jsonl")).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!rows.iter().any(|row| row["kind"] == "file_changes"));
+    let native_result = |id: &str| rows.iter()
+        .find(|row| row["kind"] == "native_result" && row["provider_call_id"] == id).unwrap();
+    for id in ["wrong-first", "wrong-last", "wrong-both"] {
+        let row = native_result(id);
+        assert_eq!(row["status"], "refused");
+        assert_eq!(row["range_edit"]["failure"], "inspect_boundary_mismatch");
+        assert!(!row.to_string().contains("rf1."));
+    }
+    let inspect = native_result("inspect");
+    assert_eq!(inspect["status"], "succeeded");
+    assert_eq!(inspect["range_edit"]["result"]["fingerprint"], proof);
+    assert_eq!(inspect["range_edit"]["result"]["start"], 2);
+    assert_eq!(inspect["range_edit"]["result"]["end"], 3);
+    let stale = native_result("stale");
+    assert_eq!(stale["range_edit"]["failure"], "range_ambiguous");
+    assert_eq!(stale["range_edit"]["correction_offered"], false);
+    assert!(!stale.to_string().contains("rf1."));
+
+    let direct: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
+    assert_eq!(direct.len(), 2);
+    for (row, op, old, new, start, end) in [
+        (direct[0], "move", before.as_slice(), moved.as_slice(), 1, 2),
+        (direct[1], "copy", moved.as_slice(), copied.as_slice(), 4, 5),
+    ] {
+        assert_eq!(row["range_edit"]["op"], op);
+        assert_eq!(row["invocation_id"], native_result(op)["invocation_id"]);
+        assert_eq!(row["write_ordinal"], 1);
+        assert_eq!(row["range_edit"]["result"]["start"], start);
+        assert_eq!(row["range_edit"]["result"]["end"], end);
+        assert_eq!(row["before_sha256"], gev_ai::ailog::sha256_hex(old));
+        assert_eq!(row["after_sha256"], gev_ai::ailog::sha256_hex(new));
+        assert_eq!(row["diff_status"], "stored");
+        let diff = std::fs::read_to_string(dirs[0].join(row["payload"].as_str().unwrap())).unwrap();
+        assert!(diff.contains("\n+A\n+B\n"), "{diff}");
+        assert!(!diff.contains('\r'), "{diff}");
     }
 }
 
