@@ -446,6 +446,9 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
     for (id, call, _) in &failure_cases {
         mutation_batch.push(edit(mutation_batch.len(), id, call.clone()));
     }
+    let mut truncated = edit(mutation_batch.len(), "schema-truncated", Value::Null);
+    truncated["function"]["arguments"] = json!(r#"{"op":"copy","source":"#);
+    mutation_batch.push(truncated);
     let stub = shell_stub(vec![
         native_shell_reply(&[
             edit(0, "wrong-first", boundary("wrong", "B")),
@@ -555,6 +558,10 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
         assert_eq!(native_result(id)["range_edit"]["source_search"], "range_no_match");
     }
     assert_eq!(native_result("schema")["range_edit"]["op"], "delete");
+    let truncated = &native_result("schema-truncated")["range_edit"];
+    assert_eq!(truncated["op"], "copy");
+    assert_eq!(truncated["failure"], "schema");
+    assert_eq!(truncated["correction_offered"], false);
 
     let direct: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
     assert_eq!(direct.len(), 2);

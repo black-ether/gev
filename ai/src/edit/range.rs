@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserializer as _, Serialize};
 
 use super::diagnostic::{escaped, refusal};
 use super::evidence::normalized;
@@ -74,27 +75,16 @@ impl RangeDetails {
         let mut details = match &call.decoded_arguments {
             Ok(NativeArguments::Edit(EditArguments::Range(edit))) => edit.details(),
             Err(_) => {
-                // A schema refusal does not retain typed arguments. Recover only
-                // the operation label from a range-shaped request for recording.
-                let raw: serde_json::Value = serde_json::from_str(&call.arguments_json).ok()?;
-                let fields = raw.as_object()?;
-                let op = match fields.get("op") {
-                    Some(value) if value == "replace" => return None,
-                    Some(value) => match value.as_str() {
-                        Some("inspect") => Some("inspect"),
-                        Some("move") => Some("move"),
-                        Some("copy") => Some("copy"),
-                        Some("delete") => Some("delete"),
-                        Some("replace_range") => Some("replace_range"),
-                        _ => None,
-                    },
-                    None if fields.contains_key("source") || fields.contains_key("destination") => {
-                        None
-                    }
-                    None => return None,
-                };
+                let mut hint = RangeHint::default();
+                // Keep top-level fields seen before a syntax error. These hints
+                // are only used for recording, after strict decoding refused.
+                let _ = serde_json::Deserializer::from_str(&call.arguments_json)
+                    .deserialize_map(&mut hint);
+                if !hint.is_range {
+                    return None;
+                }
                 Self {
-                    op,
+                    op: hint.op,
                     ..Self::default()
                 }
             }
@@ -102,6 +92,43 @@ impl RangeDetails {
         };
         details.failure = Some(failure);
         Some(details)
+    }
+}
+
+#[derive(Default)]
+struct RangeHint {
+    is_range: bool,
+    op: Option<&'static str>,
+}
+
+impl<'de> Visitor<'de> for &mut RangeHint {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an edit arguments object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        while let Some(key) = fields.next_key::<String>()? {
+            if key == "op" {
+                let op = fields.next_value::<serde_json::Value>()?;
+                if op.as_str() != Some("replace") {
+                    self.is_range = true;
+                    self.op = match op.as_str() {
+                        Some("inspect") => Some("inspect"),
+                        Some("move") => Some("move"),
+                        Some("copy") => Some("copy"),
+                        Some("delete") => Some("delete"),
+                        Some("replace_range") => Some("replace_range"),
+                        _ => None,
+                    };
+                }
+            } else {
+                self.is_range |= matches!(key.as_str(), "source" | "destination");
+                fields.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
     }
 }
 
