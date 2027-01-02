@@ -264,6 +264,62 @@ fn schema_refusals_name_encoded_and_separated_shapes_without_echoing_values() {
 }
 
 #[test]
+fn success_message_lists_post_edit_coordinates_and_readable_supplied_path() {
+    let (dir, _) = fixture("a\nb\nc\nd\ne\nf\ng\nh\n");
+    let applied = request("fixture.txt", &[("b\n", "B2\nB3\n"), ("h\n", "H\n")])
+        .apply(Some(&dir))
+        .unwrap();
+    let message = applied.message("src/main.rs", 2);
+    assert_eq!(
+        message,
+        "Edited src/main.rs: 2 replacements (lines 2–3, 9)."
+    );
+    assert!(!message.contains('\n') && !message.contains("@@"), "{message}");
+
+    let (dir, _) = fixture("a\nb\nc\n");
+    let deleted = request("fixture.txt", &[("b\n", "")])
+        .apply(Some(&dir))
+        .unwrap();
+    assert_eq!(
+        deleted.message("src/main.rs", 1),
+        "Edited src/main.rs: 1 replacement (line 2)."
+    );
+
+    let (dir, _) = fixture("before\n");
+    let applied = request("fixture.txt", &[("before", "after")])
+        .apply(Some(&dir))
+        .unwrap();
+    let path = r"C:\Users\ncode\file.txt";
+    let message = applied.message(path, 1);
+    assert_eq!(
+        message,
+        format!("Edited {path}: 1 replacement (line 1).")
+    );
+    assert!(!message.contains("\\\\"));
+}
+
+#[test]
+fn success_message_caps_the_coordinate_list() {
+    let before: String = (1..=12).map(|n| format!("line-{n:02}\n")).collect();
+    let (dir, _) = fixture(&before);
+    let edits: Vec<_> = (1..=10)
+        .map(|n| (format!("line-{n:02}"), format!("LINE-{n:02}")))
+        .collect();
+    let pairs: Vec<_> = edits
+        .iter()
+        .map(|(old, new)| (old.as_str(), new.as_str()))
+        .collect();
+    let applied = request("fixture.txt", &pairs)
+        .apply(Some(&dir))
+        .unwrap();
+    let message = applied.message("src/main.rs", 10);
+    assert_eq!(
+        message,
+        "Edited src/main.rs: 10 replacements (lines 1, 2, 3, 4, 5, 6, 7, 8, …)."
+    );
+}
+
+#[test]
 fn closest_block_classifies_differences_and_marks_copy_boundaries() {
     for (file, old, expected, block) in [
         (

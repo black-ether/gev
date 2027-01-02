@@ -374,7 +374,7 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
         assert!(result["content"]
             .as_str()
             .unwrap()
-            .contains("Applied 1 exact"));
+            .contains("Edited edit-fixture.txt: 1 replacement (line 1)."));
         assert!(!result["content"].as_str().unwrap().contains("@@"));
         assert!(stderr(&output).contains("Direct edit"));
         let dirs = session_dirs(&logs);
@@ -2411,7 +2411,10 @@ fn resume_direct_edit(shell: bool) {
         .unwrap()
         .iter()
         .any(|m| m["tool_call_id"] == "provider-edit-fixture"
-            && m["content"].as_str().unwrap().contains("Applied 1 exact")));
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("Edited edit-fixture.txt: 1 replacement (line 1).")));
     assert!(
         bodies[1].contains("stub/alpha-2"),
         "follow-up resolves current model"

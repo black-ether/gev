@@ -35,13 +35,55 @@ pub(crate) struct AppliedEdit {
     spans: Vec<(Range<usize>, Range<usize>)>,
 }
 
+const MAX_COORDINATES: usize = 8;
+
+fn line_at(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
+        + 1
+}
+
+fn resulting_line_range(text: &str, span: &Range<usize>) -> (usize, usize) {
+    if span.is_empty() {
+        let lines = text.bytes().filter(|&byte| byte == b'\n').count()
+            + usize::from(!text.is_empty() && !text.ends_with('\n'));
+        let line = line_at(text, span.start).min(lines.max(1));
+        return (line, line);
+    }
+    (
+        line_at(text, span.start),
+        line_at(text, span.end - 1),
+    )
+}
+
 impl AppliedEdit {
-    pub(crate) fn message(&self, pairs: usize) -> String {
+    pub(crate) fn message(&self, supplied_path: &str, pairs: usize) -> String {
+        let after = std::str::from_utf8(&self.after).expect("edit produces UTF-8");
+        let mut single_line = self.spans.len() == 1;
+        let mut coordinates = Vec::new();
+        for (index, (_, new)) in self.spans.iter().enumerate() {
+            if index == MAX_COORDINATES {
+                coordinates.push("…".to_owned());
+                break;
+            }
+            let (start, end) = resulting_line_range(after, new);
+            if single_line && start != end {
+                single_line = false;
+            }
+            coordinates.push(if start == end {
+                start.to_string()
+            } else {
+                format!("{start}–{end}")
+            });
+        }
+        let word = if single_line { "line" } else { "lines" };
+        let noun = if pairs == 1 { "replacement" } else { "replacements" };
         format!(
-            "Applied {pairs} exact replacement(s) in {} ({} → {} bytes).",
-            diagnostic::display_path(&self.path),
-            self.before.len(),
-            self.after.len()
+            "Edited {}: {pairs} {noun} ({word} {}).",
+            summary_path(supplied_path),
+            coordinates.join(", ")
         )
     }
 }

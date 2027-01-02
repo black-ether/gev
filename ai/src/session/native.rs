@@ -1540,7 +1540,7 @@ impl Session {
             match &call.decoded_arguments {
                 Ok(NativeArguments::Edit(args)) => match args.apply(Some(&self.worktree_dir())) {
                     Ok(applied) => {
-                        let message = applied.message(args.edits.len());
+                        let message = applied.message(&args.path, args.edits.len());
                         self.record_applied_edit(index, &applied, outcomes);
                         (ToolStatus::Succeeded, None, message)
                     }
