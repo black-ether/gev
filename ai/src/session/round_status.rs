@@ -135,11 +135,75 @@ fn civil_seconds(civil: Civil) -> i64 {
         + i64::from(second)
 }
 
+/// The host's local civil time and UTC offset for the instant at
+/// `utc_seconds`. The offset is derived from the two readings (local wall clock
+/// minus the UTC instant) and rounded to the whole minute real offsets use, so
+/// a clock tick between the two reads cannot skew it. `None` when the platform
+/// cannot report a local reading for the instant.
+#[cfg(unix)]
+fn unix_local_civil(utc_seconds: i64) -> Option<(Civil, i32)> {
+    let seconds = utc_seconds as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes into the provided tm and returns it, or
+    // null when the instant cannot be converted.
+    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+        return None;
+    }
+    let civil = (
+        i64::from(tm.tm_year) + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    );
+    Some((civil, offset_minutes(civil, utc_seconds)))
+}
+
+/// The host's local civil time and UTC offset for the current local reading.
+#[cfg(windows)]
+fn windows_local_civil(utc_seconds: i64) -> Option<(Civil, i32)> {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut system: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: GetLocalTime writes the current local SYSTEMTIME.
+    unsafe { GetLocalTime(&mut system) };
+    let civil = (
+        i64::from(system.wYear),
+        u32::from(system.wMonth),
+        u32::from(system.wDay),
+        u32::from(system.wHour),
+        u32::from(system.wMinute),
+        u32::from(system.wSecond),
+    );
+    Some((civil, offset_minutes(civil, utc_seconds)))
+}
+
+/// Local reading minus the UTC instant, in whole minutes.
+fn offset_minutes(civil: Civil, utc_seconds: i64) -> i32 {
+    ((civil_seconds(civil) - utc_seconds) as f64 / 60.0).round() as i32
+}
+
+/// UTC civil time with a zero offset: the fallback when no local reading is
+/// available (an unconvertible instant, or a platform without a civil-time
+/// API). Never returns nothing, so every platform path produces a timestamp.
+fn utc_civil(utc_seconds: i64) -> (Civil, i32) {
+    let days = utc_seconds.div_euclid(86_400);
+    let tod = utc_seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        (
+            year,
+            month,
+            day,
+            (tod / 3_600) as u32,
+            ((tod / 60) % 60) as u32,
+            (tod % 60) as u32,
+        ),
+        0,
+    )
+}
+
 /// The host's local civil time and UTC offset for `time`.
-///
-/// The offset is derived from the two readings (local wall clock minus the UTC
-/// instant) and rounded to the whole minute real offsets use, so a clock tick
-/// between the two reads cannot skew it.
 fn local_civil(time: SystemTime) -> (Civil, i32) {
     let utc_seconds = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -147,61 +211,21 @@ fn local_civil(time: SystemTime) -> (Civil, i32) {
         .unwrap_or(0);
     #[cfg(unix)]
     {
-        let seconds = utc_seconds as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r writes into the provided tm and returns it.
-        if !unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
-            let civil = (
-                i64::from(tm.tm_year) + 1900,
-                (tm.tm_mon + 1) as u32,
-                tm.tm_mday as u32,
-                tm.tm_hour as u32,
-                tm.tm_min as u32,
-                tm.tm_sec as u32,
-            );
-            let offset = ((civil_seconds(civil) - utc_seconds) as f64 / 60.0).round() as i32;
-            return (civil, offset);
+        if let Some(local) = unix_local_civil(utc_seconds) {
+            return local;
         }
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-        let mut system: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-        // SAFETY: GetLocalTime writes the current local SYSTEMTIME.
-        unsafe { GetLocalTime(&mut system) };
-        let civil = (
-            i64::from(system.wYear),
-            u32::from(system.wMonth),
-            u32::from(system.wDay),
-            u32::from(system.wHour),
-            u32::from(system.wMinute),
-            u32::from(system.wSecond),
-        );
-        let offset = ((civil_seconds(civil) - utc_seconds) as f64 / 60.0).round() as i32;
-        return (civil, offset);
+        if let Some(local) = windows_local_civil(utc_seconds) {
+            return local;
+        }
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        // No civil-time API on this platform: report UTC with a zero offset.
-        let days = utc_seconds.div_euclid(86_400);
-        let tod = utc_seconds.rem_euclid(86_400);
-        let (year, month, day) = civil_from_days(days);
-        (
-            (
-                year,
-                month,
-                day,
-                (tod / 3_600) as u32,
-                ((tod / 60) % 60) as u32,
-                (tod % 60) as u32,
-            ),
-            0,
-        )
-    }
+    // No local reading: UTC with a zero offset still yields a timestamp.
+    utc_civil(utc_seconds)
 }
 
 /// Civil date for days since the Unix epoch (Howard Hinnant's algorithm).
-#[cfg(not(any(unix, windows)))]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -305,6 +329,45 @@ mod tests {
         assert_eq!(civil_seconds((1970, 1, 1, 0, 0, 0)), 0);
         assert_eq!(civil_seconds((2000, 1, 1, 0, 0, 0)), 946_684_800);
         assert_eq!(civil_seconds((2026, 12, 31, 9, 21, 24)), 1_798_708_884);
+    }
+
+    #[test]
+    fn the_utc_fallback_always_yields_a_timestamp_that_round_trips() {
+        // The fallback every platform path ends on: no local reading still
+        // produces civil time, with a zero offset.
+        let (civil, offset) = utc_civil(1_798_708_884);
+        assert_eq!((2026, 12, 31, 9, 21, 24), (civil.0, civil.1, civil.2, civil.3, civil.4, civil.5));
+        assert_eq!(offset, 0);
+        assert_eq!(civil_seconds(civil), 1_798_708_884);
+        assert_eq!(
+            format_local(civil, offset),
+            "2026-12-31 09:21:24 +00:00"
+        );
+        for instant in [0i64, 1, 86_399, 86_400, 1_798_708_884, 951_782_400] {
+            let (civil, offset) = utc_civil(instant);
+            assert_eq!(offset, 0, "{instant}");
+            assert_eq!(civil_seconds(civil), instant, "{instant}");
+        }
+    }
+
+    #[test]
+    fn offset_minutes_derives_the_local_minus_utc_difference() {
+        // Local 09:21:24 at UTC 01:21:24 is +08:00.
+        let local = (2026, 12, 31, 9, 21, 24);
+        let utc_seconds = civil_seconds((2026, 12, 31, 1, 21, 24));
+        assert_eq!(offset_minutes(local, utc_seconds), 8 * 60);
+        // A half-hour zone is kept, not rounded away: +05:30.
+        let local = (2026, 6, 30, 12, 0, 0);
+        let utc_seconds = civil_seconds((2026, 6, 30, 6, 30, 0));
+        assert_eq!(offset_minutes(local, utc_seconds), 5 * 60 + 30);
+        // Negative offsets too: -03:30.
+        let local = (2026, 6, 30, 9, 0, 0);
+        let utc_seconds = civil_seconds((2026, 6, 30, 12, 30, 0));
+        assert_eq!(offset_minutes(local, utc_seconds), -(3 * 60 + 30));
+        // A one-second clock tick between the two reads does not skew it.
+        let local = (2026, 12, 31, 9, 21, 24);
+        let skewed = civil_seconds((2026, 12, 31, 1, 21, 25));
+        assert_eq!(offset_minutes(local, skewed), 8 * 60);
     }
 
     #[test]
