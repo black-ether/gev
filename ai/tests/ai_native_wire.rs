@@ -877,7 +877,7 @@ fn native_edit_fragments_are_typed_and_malformed_slots_keep_their_ids_and_errors
         ),
         (
             r#"{"path":"a","edits":[{"old":"a"}]}"#,
-            "missing field `new`",
+            "missing \"new\"",
         ),
         (r#"{"path":"a","edits":[]}"#, "1–32 pairs"),
         (too_many.as_str(), "1–32 pairs"),

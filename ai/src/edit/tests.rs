@@ -216,16 +216,51 @@ fn strict_schema_gives_shape_specific_corrections() {
         ),
         (
             r#"{"path":"a","edits":[{"old":"a"}]}"#,
-            "missing field `new`",
+            "edits[0] is missing \"new\"",
         ),
         (r#"["a", []]"#, "expected an object"),
-        (r#"{"path":"a","edits":[["a","b"]]}"#, "expected an object"),
+        (
+            r#"{"path":"a","edits":[["a","b"]]}"#,
+            "expected an object",
+        ),
         (r#"{"path":"a","edits":[]} true"#, "trailing characters"),
     ] {
         let refused = ExactEdit::decode(input).err().unwrap();
         assert!(refused.contains(expected), "{refused}");
     }
     assert!(ExactEdit::decode(r#"{"path":"a","edits":[{"old":"a","new":"b"}]}"#).is_ok());
+}
+
+#[test]
+fn schema_refusals_name_encoded_and_separated_shapes_without_echoing_values() {
+    let huge = "DO-NOT-ECHO ".repeat(300);
+    let double_encoded = serde_json::json!({
+        "path": "file.py",
+        "edits": format!(r#"[{{"old":"{huge}","new":"B"}}]"#),
+    })
+    .to_string();
+    let separated = format!(
+        r#"{{"path":"file.py","edits":[{{"old":"{huge}"}},{{"new":"B"}}]}}"#
+    );
+    for (input, expected) in [
+        (double_encoded, "\"edits\" must be an array, not a JSON string."),
+        (
+            separated,
+            "edits[0] is missing \"new\". Each array item must contain both \"old\" and \"new\"",
+        ),
+    ] {
+        let refused = ExactEdit::decode(&input).err().unwrap();
+        assert!(refused.contains("Invalid edit arguments."), "{refused}");
+        assert!(refused.contains("Nothing written"), "{refused}");
+        assert!(refused.contains(expected), "{refused}");
+        assert!(refused.contains("Correct format:"), "{refused}");
+        assert!(
+            refused.contains(r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#),
+            "{refused}"
+        );
+        assert!(!refused.contains("DO-NOT-ECHO"), "{refused}");
+        assert!(refused.len() <= 4096, "{}: {refused}", refused.len());
+    }
 }
 
 #[test]

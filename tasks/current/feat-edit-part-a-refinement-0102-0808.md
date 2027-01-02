@@ -1,0 +1,32 @@
+Agent: Pi
+Start time: 2027-01-02 08:08:38 +0800
+End time:
+
+- Outcome:
+
+## Requirements checklist
+
+- [x] 1. Replace raw edit argument deserialization errors with bounded, actionable schema diagnostics for double-encoded `edits`, missing `old`/`new`, and separated replacement pairs; no raw large echoes and no silent repair.
+- [ ] 2. Add a compact valid JSON example to the native edit tool description.
+- [ ] 3. Improve successful edit responses with readable paths, replacement counts, and resulting line coordinates; keep them concise without diff bodies.
+- [ ] 4. Detect Git comparison baseline changes in observed file-change windows and mark them unavailable/unreliable instead of reporting baseline transitions as modifications; preserve direct edit evidence and ordinary shell observation.
+- [ ] 5. Correct direct edit diff headers to use the supplied path in safely displayed headers per design §7.2.
+- [ ] Retain strict exact matching, execution barriers, recording contracts and profile behavior; do not implement Part B, context compaction, Gevh changes or broader filesystem monitoring.
+- [ ] Run focused verification and report changes; preserve the existing Part A implementation branch.
+
+## What changed
+
+- Edit argument decoding uses strict custom visitors that return bounded, shape-specific schema refusals with the compact valid example. Double-encoded `edits`, missing/split `old`/`new` objects and wrong types are named without echoing invalid values; duplicate/unknown fields and trailing input stay strict.
+
+## How
+
+- Replaced serde-derived edit decoding with custom `Deserialize`/`Visitor` types that validate the same strict rules but emit compact targeted reasons, truncate displayed unknown keys and cap output through the existing 4 KiB refusal bound. Schema data errors drop serde's line/column suffix; syntax and trailing errors retain location.
+
+## Verification
+
+- `cargo test --manifest-path ai/Cargo.toml --lib edit::tests`: 17 passed, including new `schema_refusals_name_encoded_and_separated_shapes_without_echoing_values`.
+- `cargo test --manifest-path ai/Cargo.toml --test ai_native_wire native_edit_fragments`: 1 passed.
+
+## Left over
+
+## Original prompt

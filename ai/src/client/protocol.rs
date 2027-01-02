@@ -1,8 +1,6 @@
-use std::{fmt, marker::PhantomData};
-
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
+use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use std::fmt;
 
 use super::config::AiConfig;
 use crate::schedule::{
@@ -268,45 +266,350 @@ pub struct NativeCall {
     pub decoded_arguments: Result<NativeArguments, CallArgumentError>,
 }
 
+/// Compact valid shape included in schema refusals and the tool description.
+pub(crate) const EDIT_FORMAT_EXAMPLE: &str =
+    r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#;
+
 /// Exact replacements against a single existing file snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactEdit {
     pub(crate) path: String,
-    #[serde(deserialize_with = "decode_pairs")]
     pub(crate) edits: Vec<Replacement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replacement {
     pub(crate) old: String,
     pub(crate) new: String,
 }
 
+fn edit_schema_error(detail: &str) -> String {
+    crate::edit::bounded_refusal(&format!(
+        "Invalid edit arguments.\n{detail}\nCorrect format:\n{EDIT_FORMAT_EXAMPLE}"
+    ))
+}
+
+fn display_key(key: &str) -> String {
+    let mut shown = String::new();
+    for (index, ch) in key.chars().enumerate() {
+        if index == 32 {
+            shown.push('…');
+            break;
+        }
+        if ch.is_control() {
+            shown.extend(ch.escape_default());
+        } else {
+            shown.push(ch);
+        }
+    }
+    shown
+}
+
+fn schema_type_error<T, E: DeError>(message: &'static str) -> Result<T, E> {
+    Err(E::custom(message))
+}
+
+/// A string field that rejects every other JSON type without echoing it.
+struct FieldString(&'static str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldString {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        struct StringVisitor(&'static str);
+        impl<'de> Visitor<'de> for StringVisitor {
+            type Value = String;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a string for {}", self.0)
+            }
+
+            fn visit_str<E: DeError>(self, value: &str) -> Result<String, E> {
+                Ok(value.to_owned())
+            }
+
+            fn visit_string<E: DeError>(self, value: String) -> Result<String, E> {
+                Ok(value)
+            }
+
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<String, E> {
+                Err(E::custom(format!("\"{}\" expected a string", self.0)))
+            }
+
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<String, E> {
+                Err(E::custom(format!("\"{}\" expected a string", self.0)))
+            }
+
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<String, E> {
+                Err(E::custom(format!("\"{}\" expected a string", self.0)))
+            }
+
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<String, E> {
+                Err(E::custom(format!("\"{}\" expected a string", self.0)))
+            }
+
+            fn visit_unit<E: DeError>(self) -> Result<String, E> {
+                Err(E::custom(format!("\"{}\" expected a string", self.0)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<String, A::Error> {
+                schema_type_error("expected a string")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<String, A::Error> {
+                schema_type_error("expected a string")
+            }
+        }
+        deserializer.deserialize_any(StringVisitor(self.0))
+    }
+}
+
+struct ItemFields {
+    old: Option<String>,
+    new: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ItemFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ItemVisitor;
+        impl<'de> Visitor<'de> for ItemVisitor {
+            type Value = ItemFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with \"old\" and \"new\"")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ItemFields, A::Error> {
+                let mut old = None;
+                let mut new = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "old" => {
+                            if old.is_some() {
+                                return Err(A::Error::custom("duplicate field `old`"));
+                            }
+                            old = Some(map.next_value_seed(FieldString("old"))?);
+                        }
+                        "new" => {
+                            if new.is_some() {
+                                return Err(A::Error::custom("duplicate field `new`"));
+                            }
+                            new = Some(map.next_value_seed(FieldString("new"))?);
+                        }
+                        "oldText" | "old_string" | "newText" | "new_string" => {
+                            return Err(A::Error::custom(format!(
+                                "unknown field `{}`. Use \"old\" and \"new\" in each pair.",
+                                display_key(&key)
+                            )));
+                        }
+                        other => {
+                            return Err(A::Error::custom(format!(
+                                "unknown field `{}`, expected `old` or `new`",
+                                display_key(other)
+                            )));
+                        }
+                    }
+                }
+                Ok(ItemFields { old, new })
+            }
+
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_str<E: DeError>(self, _: &str) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_string<E: DeError>(self, _: String) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_unit<E: DeError>(self) -> Result<ItemFields, E> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<ItemFields, A::Error> {
+                schema_type_error("expected an object with \"old\" and \"new\"")
+            }
+        }
+        deserializer.deserialize_any(ItemVisitor)
+    }
+}
+
+struct EditList(Vec<Replacement>);
+
+impl<'de> Deserialize<'de> for EditList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ListVisitor;
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = EditList;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of {old, new} pairs")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EditList, A::Error> {
+                let mut pairs = Vec::new();
+                let mut index = 0;
+                while let Some(item) = seq.next_element::<ItemFields>()? {
+                    let old = item.old.ok_or_else(|| {
+                        A::Error::custom(format!(
+                            "edits[{index}] is missing \"old\". Each array item must contain both \"old\" and \"new\"; separate {{\"old\": ...}} and {{\"new\": ...}} objects are not one replacement pair."
+                        ))
+                    })?;
+                    let new = item.new.ok_or_else(|| {
+                        A::Error::custom(format!(
+                            "edits[{index}] is missing \"new\". Each array item must contain both \"old\" and \"new\"; separate {{\"old\": ...}} and {{\"new\": ...}} objects are not one replacement pair."
+                        ))
+                    })?;
+                    pairs.push(Replacement { old, new });
+                    index += 1;
+                }
+                Ok(EditList(pairs))
+            }
+
+            fn visit_str<E: DeError>(self, _: &str) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array, not a JSON string."))
+            }
+            fn visit_string<E: DeError>(self, _: String) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array, not a JSON string."))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<EditList, A::Error> {
+                Err(A::Error::custom(
+                    "\"edits\" must be an array of {old, new} pairs, not a JSON object.",
+                ))
+            }
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array of {old, new} pairs."))
+            }
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array of {old, new} pairs."))
+            }
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array of {old, new} pairs."))
+            }
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array of {old, new} pairs."))
+            }
+            fn visit_unit<E: DeError>(self) -> Result<EditList, E> {
+                Err(E::custom("\"edits\" must be an array of {old, new} pairs."))
+            }
+        }
+        deserializer.deserialize_any(ListVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExactEdit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EditVisitor;
+        impl<'de> Visitor<'de> for EditVisitor {
+            type Value = ExactEdit;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an edit arguments object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExactEdit, A::Error> {
+                let mut path = None;
+                let mut edits = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "path" => {
+                            if path.is_some() {
+                                return Err(A::Error::custom("duplicate field `path`"));
+                            }
+                            path = Some(map.next_value_seed(FieldString("path"))?);
+                        }
+                        "edits" => {
+                            if edits.is_some() {
+                                return Err(A::Error::custom("duplicate field `edits`"));
+                            }
+                            edits = Some(map.next_value::<EditList>()?.0);
+                        }
+                        "old" | "new" => {
+                            return Err(A::Error::custom(format!(
+                                "found `{key}` outside \"edits\". Wrap the pair in an \"edits\" array."
+                            )));
+                        }
+                        other => {
+                            return Err(A::Error::custom(format!(
+                                "unknown field `{}`, expected `path` or `edits`",
+                                display_key(other)
+                            )));
+                        }
+                    }
+                }
+                let path =
+                    path.ok_or_else(|| A::Error::custom("missing field `path`"))?;
+                let edits =
+                    edits.ok_or_else(|| A::Error::custom("missing field `edits`"))?;
+                Ok(ExactEdit { path, edits })
+            }
+
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_str<E: DeError>(self, _: &str) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_string<E: DeError>(self, _: String) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_unit<E: DeError>(self) -> Result<ExactEdit, E> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<ExactEdit, A::Error> {
+                schema_type_error(
+                    "arguments must be an object with \"path\" and \"edits\" (expected an object)",
+                )
+            }
+        }
+        deserializer.deserialize_any(EditVisitor)
+    }
+}
+
 impl ExactEdit {
     pub(crate) fn decode(arguments: &str) -> Result<Self, String> {
-        let edit = serde_json::from_str::<Object<Self>>(arguments)
-            .map(|object| object.0)
-            .map_err(|error| {
-                let reason = error.to_string();
-                let hint = if reason.starts_with("unknown field `old`, expected")
-                    || reason.starts_with("unknown field `new`, expected")
-                {
-                    " Wrap the pair in an \"edits\" array."
-                } else if reason.starts_with("unknown field `oldText`")
-                    || reason.starts_with("unknown field `old_string`")
-                    || reason.starts_with("unknown field `newText`")
-                    || reason.starts_with("unknown field `new_string`")
-                {
-                    " Use \"old\" and \"new\" in each pair."
-                } else if reason.starts_with("invalid type: map, expected a sequence") {
-                    " \"edits\" must be an array of {old, new} pairs."
-                } else {
-                    ""
-                };
-                crate::edit::bounded_refusal(&format!("Invalid edit arguments.{hint} {reason}"))
-            })?;
+        let edit = serde_json::from_str::<Self>(arguments).map_err(|error| {
+            let detail = error.to_string();
+            let detail = if matches!(error.classify(), serde_json::error::Category::Data) {
+                detail
+                    .split_once(" at line ")
+                    .map_or(detail.clone(), |(message, _)| message.to_owned())
+            } else {
+                detail
+            };
+            edit_schema_error(&detail)
+        })?;
         edit.validate_pair_count()?;
         Ok(edit)
     }
@@ -320,35 +623,6 @@ impl ExactEdit {
             self.edits.len()
         )))
     }
-}
-
-// Derived structs accept positional sequences. Require maps while retaining
-// serde's duplicate/unknown field checks and streaming JSON decoding.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectVisitor(PhantomData))
-    }
-}
-
-fn decode_pairs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Replacement>, D::Error> {
-    Vec::<Object<Replacement>>::deserialize(deserializer)
-        .map(|pairs| pairs.into_iter().map(|pair| pair.0).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
