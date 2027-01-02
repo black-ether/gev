@@ -53,3 +53,25 @@ Windows native only; no WSL/Linux commands, builds, or tests were run. Scratch l
 
 ## Original prompt
 
+
+
+CM Part 1 correction — D-1 late activation
+Apply this correction in the gev repo (black-ether/gev), on branch feat/parallel-execution (baseline d7545a1, Part 1 as accepted). Jojo amended the D-1 cadence ruling: checkpointing activates on usage, not rounds. Everything else in Part 1 (the note, the extraction contract, segment files, events, display) is unchanged.
+The change
+In the segment tracker (ai/src/session/segments.rs and its call sites):
+Remove the round-based arming leg. The fifth-round-of-segment arm must no longer fire before checkpointing has activated. A session in its first segment, not yet activated, never sends the solicitation note — at round 5 or any other round.
+Activation: when a completed round's provider-reported prompt tokens first reach 7% of the declared window (the existing integer comparison; the window is AiConfig.context_window), checkpointing activates: the next request is armed, and its response closes the first segment (with the usual re-ask-once, then mechanical close, unchanged). This evaluation applies at any point in the session — the crossing may happen at round 2 or round 30; the current code only evaluates it before the first close, which is the right state condition (not yet activated = no segment closed and no activation pending), but the round-based arm must not pre-empt it.
+After activation, the existing cadence continues unchanged: a segment closes every 5 rounds from the first segment's closing round.
+No declared window → no checkpoints, ever. With the round leg gone this falls out naturally (activation needs a window); keep it that way — do not substitute any round-based fallback.
+A session that never crosses 7% produces no notes, no checkpoint outcomes, no segment files, and no recording events. Its outbound requests are byte-identical to pre-Part-1 behaviour.
+Tests
+Update the cadence tests that assert the old rule; do not delete coverage wholesale (the extraction, slug, file, and cancel-recovery tests are unaffected). Required coverage under the new rule:
+A light session (window declared, reported usage always under 7%) driven 12+ rounds: no request carries the note, no checkpoint outcome or event, no segment file.
+A no-window session driven 12+ rounds: the same.
+A late crossing (usage first reaches 7% at, say, round 12): the next request is armed, its response closes the first segment covering rounds 1–13, and the following segment closes 5 rounds later.
+An early crossing (round 2) still activates and closes promptly, as before.
+The two-boundary integration test is re-scripted so its stub usage crosses 7% of a declared window at the intended point; its other assertions (armed-only notes, stripping, files, events) stand.
+Verification scope — read carefully
+Run tests Windows-natively only, each named suite once (gev-ai lib, context_segments, and any other suite the change touches). No WSL or Linux runs — Linux verification is done separately by the reviewer. If a test cannot run on Windows, report it as not run and move on.
+Close-out
+Leave a Flowork task record for the run. Commit on feat/parallel-execution. Do not push.

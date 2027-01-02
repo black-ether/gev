@@ -37,3 +37,6 @@ End time: 2026-12-25 13:42:18 +0800
 - Step 5 provider compatibility findings observed during manual testing (Groq replaying the stream `channel` extra, OpenRouter 404) were not changed.
 
 ## Original prompt
+
+
+yes, follow Flowwork.md and do the fix

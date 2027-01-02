@@ -35,3 +35,9 @@ End time: 2026-12-26 10:58:00 +0800 CST
 - Not pushed or merged (authorization not requested).
 
 ## Original prompt
+
+
+NT6 Part 1 correction, on feat/parallel-execution at cca6379. One defect: execution_end ordering. The completion stamp is written by CompletionFinalizer's Drop at worker-closure exit, so ends are ordered by when a worker finishes its bookkeeping (result production, spool settle, record writes), not by when its execution completes. Under load, ends can invert relative to true completion order — Ether's full-suite run of parallel_batch_executes_concurrently_and_preserves_invocation_order recorded ends [call_1, call_2, call_0] against the forced completion order [call_2, call_1, call_0]; the test passes in isolation. Fix: take the completion stamp where the execution actually completes — when the executor's result is produced/handed off — before the post-completion bookkeeping, so end order is guaranteed by the mechanism. Change nothing else. Re-run gev-ai lib + se1_shell + se1_embedded_log + cli_pipes and report per-suite counts with runner exit codes; the ordering test must pass in a full se1_shell run, not only isolated.
+
+refernce, read if needed
+"C:\Users\ncode\Downloads\NT6P1-E1-EVALUATION.md"

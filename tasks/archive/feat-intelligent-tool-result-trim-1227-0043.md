@@ -65,3 +65,68 @@ Windows native only; no WSL/Linux commands, builds or tests were run. All named 
 - No known functional leftovers. Part 2 bypass lists were explicitly out of scope. The pre-existing untracked file `C：tempusage.txt` (not created or modified by this task) remains untouched. Changes are committed on `feat/parallel-execution` and pushed as requested.
 
 ## Original prompt
+
+
+intelligent_tool_result_trim — implementation prompt
+Branch feat/parallel-execution, baseline ffd1849. Part 1 of 2 (Part 2 adds the bypass lists; nothing here depends on it). Reasoning: high.
+Add model-directed trimming of long tool results, as a sibling of the checkpoint/collapse machinery (CM Parts 1–4, all accepted). It is projection-only: canonical history and recording stay untouched, exactly like collapse. The decisions below are Jojo's rulings — implement them as stated.
+The feature
+When a tool result's bounded_text is at least the threshold (default 8192 bytes), its first full projection is rendered numbered, with a solicitation note appended inside the result's content. The model replies with a summary block naming the call. From the next request on, that result projects as the summary, any kept lines copied exactly, and a pointer to a saved copy of the full output. Any failure or non-answer keeps the original result.
+First presentation (projection of an eligible, unresolved result)
+[tool result: call_3]
+ 1| running 90 tests
+...
+97| 89 passed; 1 failed
+
+[gev note: long result. Reply with
+<tool_result_sum call="call_3">short summary</tool_result_sum>
+Optionally add keep="line ranges" to keep exact lines.
+Or reply "keep all". If the result is irrelevant, say why.
+Then continue your task.]
+Line numbers are right-aligned to the width of the last line's number, format <n>| <line>. The note text is verbatim as above with the result's own provider_call_id substituted. The note follows the last numbered line after one blank line.
+Replacement (from the next request after a valid block)
+With ranges:
+[tool result: call_3]
+One parser test failed.
+ 42| test parser::usage ... FAILED
+ 43|   expected 2, got 1
+ 44|   at tests/parser.rs:88
+Other lines omitted. Full output: <path>
+Summary only: header, summary, Full output: <path>. "Other lines omitted." appears only when ranges were kept and do not cover every line. Kept lines are copied from canonical bounded_text by line index — the same split the numbering used — so they are exact by construction, and keep their original numbers.
+Configuration (Jojo's rulings)
+Two new profile settings, on the same path as the Part 3 knobs and context_management (raw profile option, allowed keys, resolution into the effective config, daemon dispatch, editor profile carry, profile show/capture/template):
+intelligent_tool_result_trim = "on" | "off" — strict parse like ContextManagement; anything else fails profile load naming the field. Default "on".
+intelligent_tool_result_trim_threshold_bytes — positive integer, default 8192, validated at profile load.
+Both are carried per turn in the policy resolved from the turn config, beside the CM fields in SegmentPolicy (or an equivalent sibling struct). Trim is independent of context_management: "off" there must not disable trim, and trim's "off" must not affect CM. Note the consequence for existing tests: fixtures that assert CM-off silence and also produce a long result need trim explicitly off in their config — adjust the fixture's config, do not weaken the CM-off assertions.
+Mechanism
+State: a per-session trim map keyed by provider_call_id — Pending / Trimmed { summary, keep ranges, saved path } / KeptAll / Declined — plus the set of history indices whose assistant text carried consumed blocks (for stripping, below). Follow the segment tracker's patterns in ai/src/session/segments.rs; a sibling module is fine.
+Eligibility, judged at projection time in project_messages: bounded_text.len() >= threshold, trim enabled for the turn, no resolved state for the call, and the containing ToolResults message is not pinned at projection time (history index < first_segment_end). Pinned results are never noted and never replaced — including a result that was trimmed before segment 1 closed and becomes pinned at the close: the projection-time check makes the replacement simply stop applying.
+Noting: build_outbound determines which results this dispatch notes (eligible + unresolved) and passes that set into project_messages, mirroring how armed is passed today. Noting registers Pending. A failed dispatch consumes nothing: the result stays Pending and the note re-attaches on the next full presentation.
+Presented-in-full tracking: resolution may only judge a response against results that were actually presented in full in the dispatch that produced it. trim_to_fit can stub or cap a Pending result in its first presentation (byte-bound pressure or recovery shortening) — that presentation never reached the model and must not count. Carry a per-dispatch in-flight record (Pending call IDs presented in full), set at dispatch, cleared by fail_dispatch without resolving — the segment tracker's InFlight is the model.
+Resolution at commit: parse the response text when the native batch commits (commit_native_batch / finish_done), beside segment closes — never at response receipt, so a cancelled or dropped batch resolves nothing and Pending survives.
+Block grammar: <tool_result_sum call="ID">summary</tool_result_sum>, with optional keep="..." on the opening tag. keep is either all, or comma-separated items N / N-M (1-based, within the canonical line count, ascending, non-overlapping). Summary is the block body trimmed; empty summary is invalid.
+A standalone line whose trimmed content is keep all (case-insensitive) counts as keep-all for a call only when exactly one Pending result was presented in full in that dispatch; with several presented, only the tagged form resolves each call.
+Per-call independence: one response may resolve several calls; a defective block invalidates only its own call (→ Declined, original kept). Missing block for a presented call → Declined. Unknown or unpresented call IDs are ignored.
+If the resulting replacement (summary + kept lines + pointer) would be no smaller than the original bounded_text, treat the block as Declined and keep the original.
+Save before replace (Jojo's rule, same shape as file-before-collapse): on a valid summary block, first write the full output to <session dir>/trimmed-results/<sanitised call id>.txt (the session dir is the same one that holds segments/; sanitise the call ID to [A-Za-z0-9._-], others → _; dedupe with -2, -3 suffixes like segment files). Content: if the result has a spool artifact whose file reads successfully, copy its bytes — for capped outputs that file is the true full output; otherwise write bounded_text. If the write fails, the call is Declined and the original result is kept. Only a successful save records Trimmed.
+Stripping: consumed blocks (and a consumed standalone keep all line) are stripped from later projections of the assistant message that carried them — canonical text untouched. Record the history index at resolution and strip in project_messages, analogous to strip_checkpoint_block at strip boundaries; tags for unresolved or foreign calls are the model's prose and stay.
+Retention: extend the segment_retention machinery (sweep_old_segment_files, setup_segment_retention, the with-session drop cleanup) so trimmed-results/ files get the same treatment as segments/ files — same inactivity rule, same live-session exemption, same sweep entry points (session set_config, daemon serve() startup).
+Display/recording: mirror the checkpoint — an Outcome::ToolResultTrim (or similarly shaped variant) emitted at resolution, a tool_result_trim recording event carrying the call ID and saved path, and a gray CLI line via a shared helper beside checkpoint_line: trimmed · <call_id> · <summary's first line>. The editor ignores the outcome, as it does the checkpoint outcome.
+Tests (all required)
+Noted first presentation (numbering, header, verbatim note with the right call ID), then summary-only replacement from the next request, pointer to a file whose contents equal the original text.
+Replacement with ranges: kept lines byte-exact with original numbers, "Other lines omitted." present; ranges covering every line omit that line.
+Keep-all via keep="all" and via the standalone line (single presented call); result projects unmodified afterwards and is never re-noted.
+Irrelevant-style block (summary stating why) replaces like any summary.
+Missing block → original kept, note never re-attached. Invalid ranges (out of bounds / descending / overlapping) → that call Declined, a sibling call's valid block in the same response still resolves.
+Save failure (injected, in the style of the segment write-failure test) → original kept, no replacement, no outcome.
+Pinned: a long result in segment 1 is never noted once segment 1 has closed; and a result trimmed before the close projects in full again after the close.
+Artifact-backed result: saved file content equals the artifact file's bytes.
+Cancelled/dropped batch carrying blocks resolves nothing; the calls stay Pending and resolve on a later response.
+Length-rejected first presentation: Pending survives, note re-attaches on the retry's projection.
+Ladder-stubbed first presentation (result stubbed by trim_to_fit in the carrying request): the response's missing block is not a decline; the note re-attaches when the result next projects in full.
+Settings: trim "off" → byte-identical projections to today, no files; context_management = "off" + trim on → trimming works, no checkpoints; threshold knob (below → untouched, at → noted); invalid values fail profile load naming the field.
+Retention: days:N sweep removes old trimmed-results/ files of inactive sessions and spares live ones; with-session removes them at session drop.
+Stripping: later projections of the resolving response contain no <tool_result_sum> block; canonical history and the recording keep the raw text.
+Verification scope (Jojo's standing rule)
+Run tests Windows-natively only, named suites once each — no WSL or Linux runs. Linux verification is Ether's VM plus CI. If a test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on. Suites: gev-ai lib, context_segments, ai_session, se1_shell, se1_embedded_log, ai_client, ai_native_wire, cli_pipes, cli bin, tui check — plus any new suite you add.
+Leave a Flowork task record for the run, as with the CM parts. Commit on feat/parallel-execution and push.

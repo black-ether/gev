@@ -58,3 +58,22 @@ Additional checks on Windows: `cargo check --manifest-path ai/Cargo.toml --tests
 - No CI dispatch was run locally.
 
 ## Original prompt
+
+
+NT6 Part 3 — Daemon route, editor preview, route checks: implementation prompt for Pi
+Base: feat/parallel-execution at 899a57d (NT6 Parts 1–2 landed and ACCEPTED). 
+
+Complete NT6 on the remaining surfaces (Part 3) in gev:
+Daemon route: a batch runs concurrently within the single active turn (one turn at a time per session remains), with each execution's output events streamed to the client, attached or detached. The executions in the set share the session's single scope, derived from the forwarded environment snapshot on this route.
+Editor preview: the live dispatch preview shows each running command in the batch.
+Provider flag: do not add a parallel_tool_calls flag. DeepSeek already returns multiple calls without it; check Groq and OpenRouter with two independent commands as part of this work, and report if either returns only one — the flag question reopens only then.
+Trimming compatibility: the outbound history trimming (7c036a8) must treat a parallel batch as indivisible — it may stub a result's content, but never retain an assistant message with multiple tool calls while removing some of its result entries.
+Tests (exit criteria for this part):
+Daemon route: a multi-command batch runs concurrently within one turn, with per-command output events and whole-batch cancellation, tested both attached and detached.
+Editor preview lists each running command in the batch.
+Provider routes: Groq and OpenRouter each checked with two independent commands (DeepSeek already observed returning multiple calls); report if either returns only one.
+Trimming indivisibility: a batch containing multiple large outputs that triggers the 8 MiB request bound is trimmed without splitting the batch — the assistant message never survives with any of its result entries removed.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Run the affected suites locally (gev-ai lib + se1_shell + se1_embedded_log + cli_pipes) and report per-suite counts with the runner's own exit codes.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only the suites named above, once each. Do not run full-workspace test passes, unrelated suites, or repeat runs to chase a flake. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.
+
+commit and push after finishing.

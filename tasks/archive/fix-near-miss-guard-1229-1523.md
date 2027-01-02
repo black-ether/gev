@@ -54,3 +54,22 @@ Windows-native only; no WSL/Linux runs.
 - No docs updated beyond this task record.
 
 ## Original prompt
+
+
+B6. Near-miss subcommand guard (Jojo)
+A typo'd subcommand (gev conifg, gev sesion) currently falls through to
+the implicit ask and costs a model round trip. Guard it, same shape as the
+path-like guard:
+A single bare argument within edit distance 1 of a subcommand (open,
+  new, session, model, profile, config, ext), counting a swapped
+  adjacent pair as one edit (Damerau), exits 2 with a "did you mean
+  gev <subcommand>?" message. Never auto-run the corrected command.
+Skip arguments shorter than 4 characters.
+gev -- <word> sends the word as a question anyway. This reintroduces --
+  solely as this guard's override (it was removed in A8); it bypasses only
+  the near-miss guard, nothing else.
+Multi-word input is unchanged: gev what is config still asks.
+Test: conifg, sesion, modle, porfile each exit 2 naming the intended
+subcommand; hey passes through as a question; gev -- conifg asks;
+multi-word input unchanged; a 3-character near-miss (e.g. opn) passes
+through. follow flowork

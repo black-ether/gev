@@ -54,3 +54,29 @@ Windows native only; no WSL/Linux commands, builds or tests were run. No new dep
 - No known functional leftovers. Part 4 display work was out of scope; profile resolution carries the setting to existing hosts and daemon dispatch. The pre-existing untracked file `C：tempusage.txt` (not created or modified by this task) remains untouched in the working tree. Fixes are committed on `feat/parallel-execution` and pushed as requested.
 
 ## Original prompt
+
+
+CM Part 4 — the context_management mode switch
+Implement this in the gev repo (black-ether/gev), on branch feat/parallel-execution (baseline e81faa8; Parts 1–3 are landed and accepted). Add a profile setting that turns the whole context-management feature on or off. No plugin system — the value is an enum with room to grow, nothing more.
+The setting
+A new profile setting on the same path as the Part 3 knobs (raw option in ai/src/profile.rs with the allowed-keys list updated, validated at profile load, resolved into the effective config, daemon-resolved at dispatch, carried by SegmentPolicy so the turn's value governs):
+context_management = "checkpoint" — the default, and the only on-mode today: behaviour exactly as Parts 1–3 delivered it.
+context_management = "off" — the whole feature stops (below).
+Strict validation in the established style: any other string fails the profile load, naming context_management. Unset means "checkpoint". The profile show/capture surfaces cover the new field, as Part 3 did for the four knobs.
+What "off" means
+With the mode off for a turn:
+No solicitation note is added to any request; checkpointing never activates; no segment closes; no segment files are written; no checkpoint or collapse outcomes or recording events are produced.
+No proactive collapse. Segments closed during an earlier on-period are left exactly as they are — not collapsed while off, and their state is not cleared.
+No reactive recovery: a provider length rejection takes the ordinary error path (notice, turn ends), as it did before context management.
+The emergency byte ladder still runs, exactly as it does today — including its standing rule that a user message is never dropped, which holds in both modes (that was a correctness fix to the ladder, not a feature behaviour).
+The switch is per-turn and stateless, like the other knobs: flipping off takes effect from the next turn; flipping back to "checkpoint" resumes with prior segment state intact. segment_retention and its sweep are unaffected by the mode.
+Tests
+An off session with a declared window and usage that would cross the activation and collapse thresholds, driven 12+ rounds: total silence — no note in any outbound request, no segment directory files, no checkpoint/collapse outcomes or events; requests otherwise normal.
+Off + a provider length rejection: no retry, the ordinary error path runs, the session answers a later ask.
+Off + a request over the 8 MiB bound: the emergency ladder trims and the send dispatches (pre-CM behaviour), user messages intact.
+A flip sequence on one session: on (a segment closes) → off (pressure applied: no collapse, no new checkpoints) → on (checkpointing and collapse resume, the earlier segment still collapsible).
+An invalid context_management value is rejected at profile load, naming the field. Defaults preserve the accepted behaviour — the existing suites pass unchanged.
+Verification scope — read carefully
+Run tests Windows-natively only, each named suite once (gev-ai lib, context_segments, ai_session, se1_shell, se1_embedded_log, cli_pipes, the CLI binary, and a cargo check of the editor crate if it is touched). No WSL or Linux runs — Linux verification is done separately by the reviewer. If a test cannot run on Windows, report it as not run and move on.
+Close-out
+Leave a Flowork task record for the run: files changed, how each part was implemented, the verification evidence (commands and counts), anything not run, leftovers. Commit on feat/parallel-execution adn push when finished the task cleanly.

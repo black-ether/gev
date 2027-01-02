@@ -52,3 +52,19 @@ Focused verification:
 - Full CI dispatch not run; only local required suites and focused checks were run.
 
 ## Original prompt
+
+
+NT6 Part 2 — Spool under parallel load: implementation prompt for Pi
+Base: feat/parallel-execution at 1001ab6
+
+Fix the overflow spool for parallel load (NT6 Part 2) in gev. Batches now execute concurrently (Part 1); the spool still assumes one writer at a time. The approach is decided — implement exactly this:
+Artifact file create/remove currently happens under the session spool mutex, serialising the set; move the file work out of the mutex (do not shard the lock).
+Each artifact reserves its full 8 MiB cap against the session quota from first write until settle, so reservation alone can starve late siblings; count actual bytes written instead (do not partition the quota into per-execution shares). The counting must be race-free: use atomic quota accounting or short-lived reservations for individual writes, so two concurrent writers cannot both observe the same available capacity and both consume it. Do not restore full 8 MiB upfront reservations, and do not hold the spool mutex during filesystem operations. The 64 MiB and 32-file limits must remain effective under concurrent writes.
+The 1 s writer-settle deadline stays, but whether a writer has settled must be checked without blocking the Session poll path.
+The 64 MiB and 32-file session limits still apply — do not raise them. When either is reached, commands still run, and the result states that output was not fully saved; never fall back to the excerpt alone silently.
+Tests (exit criteria for this part):
+Concurrent artifacts do not starve each other on reservation (actual bytes counted).
+Concurrent writers cannot push the session past the 64 MiB or 32-file limit.
+The poll path carries no blocking settle wait.
+At either session limit (64 MiB, 32 files) commands still run and the result states that output was not fully saved.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Run the affected suites locally (gev-ai lib + se1_shell + se1_embedded_log + cli_pipes) and report per-suite counts with the runner's own exit codes.

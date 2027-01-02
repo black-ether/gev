@@ -47,3 +47,25 @@ No code changed. Only this investigation record was added and archived.
 - No code changed; awaiting direction before fixing. If fixing later, the test's sleep-based completion ordering (or the narrow two-atomic stamp publication window) are the identified places to address.
 
 ## Original prompt
+
+
+start a new flowork task.
+Investigate parallel_batch_executes_concurrently_and_preserves_invocation_order on macOS Intel. Actual execution_end order was call_2, call_0, call_1; expected call_2, call_1, call_0. Determine whether the test relies on sleep timing, or whether gev records harvest order instead of completion order when two calls finish between polls. Check the CI failure log for earlier occurrences. Report before changing code.
+
+log from github ci test (macos-15-intel):
+
+failures:
+
+---- parallel_batch_executes_concurrently_and_preserves_invocation_order stdout ----
+
+thread 'parallel_batch_executes_concurrently_and_preserves_invocation_order' (66389) panicked at tests/se1_shell.rs:5733:5:
+assertion `left == right` failed: execution_end follows completion order
+  left: [String("call_2"), String("call_0"), String("call_1")]
+ right: [String("call_2"), String("call_1"), String("call_0")]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    parallel_batch_executes_concurrently_and_preserves_invocation_order
+
+test result: FAILED. 91 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.29s

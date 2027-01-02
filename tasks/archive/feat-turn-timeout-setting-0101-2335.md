@@ -46,3 +46,11 @@ Config list/set and the config page need no key-specific code: both render and e
 - Pre-existing uncommitted `AGENTS.md` modification is owner-owned and was left untouched/uncommitted.
 
 ## Original prompt
+
+Follow Flowork. Branch feat/edit-native-cli. Disable turn non-execution time cap by default.
+
+Current: TURN_TIMEOUT 300s hardcoded in cli/src/session_driver.rs, budget counts model thinking/generation, excludes shell execution. Slow models hit it mid-task after many rounds.
+
+Change: profile setting `turn_timeout_s`, default 0 = no cap. Positive value caps as today. Wire through shared settings registry/store, config list/set, config page. Keep NonExecutionBudget machinery for when set.
+
+Tests: only necessary — default no timeout, set value still times out. Windows-native named suites once.

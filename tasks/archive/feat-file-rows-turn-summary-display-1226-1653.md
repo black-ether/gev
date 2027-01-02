@@ -46,3 +46,30 @@ Windows native only; no WSL/Linux commands, builds, or tests were run.
 - The terminal TTY styled path was covered by `LiveRenderer` unit tests; no native pseudo-terminal run was available or requested in the named suites.
 
 ## Original prompt
+
+
+File rows + turn summary, v3 Part 3 (display)
+
+Render the two displays fed by v3 Parts 1 and 2 in the embedded CLI, in the live renderer's existing gray style, all on stderr (stdout stays answer-only).
+File rows. When a batch's file-changes outcome arrives, print one committed row per changed file, directly under that batch's settled command lines, indented two spaces:
+  created {path} · +{lines}
+  modified {path} · +{added} −{removed}
+  deleted {path} · −{lines}
+A binary file's row shows no line counts (  created {path} · binary). If a batch changed more than 10 files, show the first 10 rows and one final row   … and {n} more files. Paths are as the outcome carries them (relative to the repository root). The renderer also accumulates the turn's file totals (files per classification, total lines added/removed) for the summary.
+Turn summary. When the turn-summary outcome arrives (it follows the model's final answer), print a block like:
+─ turn summary ─────────────────────────────
+DeepSeek | DeepSeek-V4.1-Flash-1214 · 52.3s · 4 rounds · 3 tool calls
+input 159k · fresh 31k · cache read 128k (81% hit) · output 2.9k (reasoning 1.1k)
+context peak 96k / 1.0M (9.6%) · trimmed 2 outputs · 412 KB dropped
+files 1 modified · +12 −3
+log C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl
+Rules, all in the spirit of the existing stats line:
+Token counts compact (159k, 2.9k); duration from the aggregate; the calls segment gains  · {n} failed only when failures occurred.
+Segments appear only when their data exists: no cache split when the provider reported no cache fields (then the input segment is just input {n}); no reasoning parenthetical when unreported; no cost segment unless a cost was reported (when it is, append  · $0.0123 style to the input line, four decimal places below a dollar, two above). Fresh = input − cache-read − cache-write, shown only when at least one cache component exists.
+The context-peak segment appears only when the effective config carries a context window (v2 Part 1) — peak prompt tokens over the window, one decimal. The trim segment appears only when trims occurred, bytes compact (KB/MB). Either may be absent independently; if both are absent the line is omitted.
+The files line appears only when the turn changed at least one file; classifications with zero count are skipped within it.
+The log line appears only when this ask was actually recorded, and shows the session's events file path, built from the same resolution the recorder used.
+When stderr is not a terminal, the rows and the summary print as plain lines (no escape codes) at the same points; nothing about stdout changes in either mode.
+Tests: renderer/frame unit tests in the existing style — row formatting for each classification including binary and the 10-row collapse; summary composition with each optional segment present and absent (cache split, reasoning, cost, peak with and without a window, trims, files, log path); hit-rate and fresh-input arithmetic; the plain (non-terminal) rendering emits the same text without escape codes.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution; and push if done with no major issue.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only these, once each: the cli crate's tests, gev-ai lib, se1_shell, se1_embedded_log, cli_pipes. Report per-suite counts with the runner's own exit codes. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.

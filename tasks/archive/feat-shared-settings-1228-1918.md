@@ -83,3 +83,164 @@ The disposable baseline worktree and its scratch target were removed after evide
 - The pre-existing `se3_embedded::interrupt_guard_restores_the_previous_handler` Windows failure remains unfixed; it reproduces identically at baseline `05c10d5`.
 
 ## Original prompt
+
+
+Follow Flowork.
+Implement a shared settings core in gev-ai plus a non-interactive  
+`gev config list/set/unset` command. No interactive page, no new  
+dependencies. This is Part 1 of 2; Part 2 (interactive page) builds on  
+this core, and the editor/gevh will render over it later, so the core  
+API must not leak CLI assumptions.
+
+## Why
+
+Profile settings are defined in ~5 drifting places (Profile fields,  
+KEYS + unknown-key message, parse/validate, render/template,  
+ProfileChanges, profile show, editor rows). One registry in gev-ai  
+becomes the single definition; consumers read it.
+
+## Core: `ai/src/settings.rs`
+
+pub struct SettingDef {
+    pub key: &'static str,         // TOML key
+    pub label: &'static str,       // user-facing name
+    pub group: Group,              // Model | Shell | Display | Context | Limits | Global
+    pub kind: Kind,
+    pub scope: Scope,              // Profile | Global (ai.toml)
+    pub description: &'static str,
+}
+pub enum Kind {
+    Pick(&'static [&'static str]),
+    Bool,                          // capabilities.shell, tri-state
+    Int { min: u64, max: u64 },
+    Text,
+    LongText,                      // system_prompt_extra
+    List,                          // comma-separated, per-entry validated
+    Provider,
+    Model,
+}
+pub enum SettingValue { Pick(String), Bool(bool), Int(u64), Text(String), List(Vec<String>), Unset }
+pub enum Source { Profile, Default, Global }
+pub struct SettingState {
+    pub def: &'static SettingDef,
+    pub value: SettingValue,       // effective
+    pub source: Source,
+    pub display: String,           // core-formatted; frontends never reformat
+}
+pub fn registry() -> &'static [SettingDef];
+
+pub struct SettingsStore { /* profiles dir + ai.toml path */ }
+impl SettingsStore {
+    pub fn state(&self, profile: &str) -> Result<Vec<SettingState>, ProfileError>;
+    pub fn set(&self, profile: &str, key: &str, value: SettingValue)
+        -> Result<SettingState, ProfileError>;
+    pub fn reset(&self, profile: &str, key: &str)
+        -> Result<SettingState, ProfileError>;
+    pub fn providers(&self) -> Vec<ProviderChoice>;   // from ai.toml
+    // models(): fetch provider /models via existing client code,
+    // Err when unreachable (caller falls back to free text)
+}
+
+`set` writes one key immediately through the existing locked  
+transaction (`update_profile` / span edit, comments preserved),  
+validates first, writes nothing on refusal, re-reads and returns the  
+new state. Frontends never construct `ProfileChanges`.
+
+## Registry contents (label / key / kind / default)
+
+Model: Provider/`provider`/Provider; Model/`model`/Model;  
+System prompt/`system_prompt_extra`/LongText/empty;  
+Editor context/`context_policy`/Pick(view,none)/view.  
+Shell: Shell execution/`capabilities.shell`/Bool tri-state/on;  
+Textual tool calls/`textual_tool_calls`/Pick(off,execute)/off;  
+Parallel shell calls/`max_parallel_shell_calls`/Int 1–32/10.  
+Display: Reasoning lines/`reasoning_lines`/Int 0–11/0;  
+Sound effects/`sfx`/Pick(off,on)/off, ****global scope****.  
+Context: Context management/`context_management`/Pick(checkpoint,off)/checkpoint;  
+Checkpoint starts at/`checkpoint_activation_percent`/Int 1–99/7;  
+Checkpoint every/`checkpoint_interval_rounds`/Int ≥1/5;  
+Collapse starts at/`collapse_trigger_percent`/Int 1–99/50;  
+Collapse down to/`collapse_target_percent`/Int 1–99/40;  
+Protect recent segments/`collapse_protect_recent_segments`/Int ≥0/1;  
+Trim long results/`intelligent_tool_result_trim`/Pick(on,off)/on;  
+Trim threshold/`intelligent_tool_result_trim_threshold_bytes`/Int/8192;  
+Trim bypass extensions/`intelligent_tool_result_trim_bypass_extensions`/List/empty;  
+Trim bypass paths/`intelligent_tool_result_trim_bypass_paths`/List/empty.  
+Limits: Inline output bytes/`max_inline_output_bytes`/Int/51200;  
+Inline output lines/`max_inline_output_lines`/Int/2000.  
+Global: Segment retention/`segment_retention`/Pick(keep,with-session,days:N)/keep,  
+****global scope**** (days:N validated as today).
+
+Descriptions: one short line each, from the existing field docs.
+
+## Semantics the core owns
+
+- Tri-state shell: omitted is `Unset`, display `on (default)`;  
+    explicit false displays `off (standing opt-out)`; explicit true  
+    `on`. Never display omitted as disabled. `reset` clears the key.
+- Cross-field: `collapse_target_percent < collapse_trigger_percent`  
+    on the effective pair; provider/model pair rules as today  
+    (clearing provider while model stands refuses). Refusal writes  
+    nothing, error names the fields.
+- `reset` = remove key, back to intrinsic default; resetting an  
+    unset key is a no-op success.
+- First write under built-in `default` materialises  
+    `profiles/default.toml` (template header + the one key).  
+    Assignment semantics unchanged.
+- Global-scope writes go to ai.toml with the same comment-preserving  
+    span-edit discipline. Move the existing cli sfx persist helper  
+    into the core; cli `--sfx/--no-sfx` keeps working through it.
+- Values are read fresh from file on every `state`/`set` — no  
+    caching; external TOML edits are visible on next read.
+- When the profile's provider and model have no declared
+  `context_window`, mark the checkpoint and collapse settings as
+  inactive, with the reason. Don't change their stored values. Add
+  a field to `SettingState` for this status, so the CLI, `--json`
+  and Part 2 all show it. If the model can't be determined, say the
+  status is unknown. Test declared, missing and unknown cases.
+
+- `segment_retention` needs its own kind, `Kind::Retention`, with
+  choices `keep`, `with-session` and `days:<number>`, validated
+  exactly as today. An existing `days:30` must display and save
+  correctly. Test valid values, and reject `days:N`, `days:` and
+  non-numbers. The API must let Part 2 ask for the number
+  separately.
+
+## Consumers switched to the registry (same commit series)
+
+- Profile template (`profile_template`) generated from registry.
+- Unknown-key error message lists registry keys.
+- `profile show` renders from `SettingsStore::state`.  
+    Behaviour and wording stay equivalent; update tests that pin them.
+
+## CLI: `gev config`
+
+- `gev config list [profile]` — grouped rows: label, effective  
+    value, `(profile)`/`(default)`/`(global)` source. Default profile  
+    argument = currently assigned. `--json` emits the same as JSON  
+    (key, label, group, value, source).
+- `gev config set [profile] <key> <value>` — validate + write,  
+    print `key = value (profile <name>)`. Invalid refuses, exit 2,  
+    named error, nothing written.
+- `gev config unset [profile] <key>` — reset, print resulting  
+    `key = <default> (default)`.
+- Bare `gev config` prints usage for now (Part 2 makes it the page).
+- Help: add `config` to the main help command list and `--help-all`  
+    with list/set/unset rows.
+
+## Tests
+
+Core: registry↔KEYS parity (every profile key has a def, every  
+profile-scope def is a real key; capabilities.shell accounted);  
+registry defaults match `apply_profile_limits` outcomes; set/reset  
+round-trip per kind incl. tri-state shell (unset→false→reset),  
+LongText with newlines, List validation; cross-field refusal writes  
+nothing; default materialisation; global set/reset preserves ai.toml  
+comments; external edit visible on re-read.  
+CLI: list/set/unset happy + invalid + named profile + --json shape.
+
+Run on Windows, once each: ai lib suite, cli bin suite, and every cli  
+test target — cli_ask, cli_command, cli_delegate, cli_model,  
+cli_pipes, cli_recovery, cli_setup, se3_embedded. Report counts per  
+target and any failure verbatim; a known pre-existing failure must  
+be named as such with evidence, not silently skipped.

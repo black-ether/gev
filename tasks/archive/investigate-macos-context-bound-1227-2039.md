@@ -51,3 +51,20 @@ No code changed. Only this investigation record was added and archived.
 - No fix applied per investigation-only request. Follow-up options (not done): raise/decouple the test wait deadline for the 8 MiB fixture, or reduce `trim_to_fit`'s repeated full-request serialization (e.g. measure deltas/cached base size). Temporary logs/scratch were removed.
 
 ## Original prompt
+
+
+there's also a test failure on macos on github CI, could you look into it and indentify the root cause? no code change, investagation only
+
+failures:
+
+---- native_context_bound_shortens_newest_batch_and_keeps_later_sends_available stdout ----
+
+thread 'native_context_bound_shortens_newest_batch_and_keeps_later_sends_available' (65094) panicked at tests/se1_shell.rs:529:9:
+timed out waiting; outcomes so far: [AnswerCompleted { usage: Some(Usage { prompt_tokens: Some(10), completion_tokens: Some(2), cost: None, raw: Some(Object {"completion_tokens": Number(2), "prompt_tokens": Number(10)}) }), disposition: ToolBatch }, ExecutionStarted { execution_id: ExecutionId(1), command: "echo big" }, ExecutionStarted { execution_id: ExecutionId(2), command: "echo big" }, ExecutionCompleted { execution_id: ExecutionId(1), result: ExecResultSummary { outcome: "exited", exit_code: Some(0), signal: None, reason: None, duration_ms: 0, timeout_clamped: false, cleanup: "complete", cleanup_reason: None, raw_bytes_observed: 51200, sanitised_bytes_produced: 51200, retained_bytes: 51200, omitted_bytes: 0, sanitised_lines_produced: 1, retained_lines: 1, omitted_lines: 0, capture: "complete", cleanup_failure: None, stream: None } }, NativeToolSettled { invocation_id: InvocationId(1), execution_id: ExecutionId(1), status: Succeeded }, ExecutionCompleted { execution_id: ExecutionId(2), result: ExecResultSummary { outcome: "exited", exit_code: Some(0), signal: None, reason: None, duration_ms: 0, timeout_clamped: false, cleanup: "complete", cleanup_reason: None, raw_bytes_observed: 51200, sanitised_bytes_produced: 51200, retained_bytes: 51200, omitted_bytes: 0, sanitised_lines_produced: 1, retained_lines: 1, omitted_lines: 0, capture: "complete", cleanup_failure: None, stream: None } }, NativeToolSettled { invocation_id: InvocationId(2), execution_id: ExecutionId(2), status: Succeeded }, Notice("context trimmed — dropped 5 oldest complete exchanges; shortened 2 newest-batch results")]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    native_context_bound_shortens_newest_batch_and_keeps_later_sends_available
+
+test result: FAILED. 91 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.26s

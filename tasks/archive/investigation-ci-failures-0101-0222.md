@@ -73,3 +73,16 @@ Windows-native only, quiet, via `pp task --quiet --oneshot` at revision `92996cb
 - `091fe18` was not present in this checkout's history.
 
 ## Original prompt
+
+
+Follow Flowork. Investigate remaining CI failures from run 52957986206 (first nextest run, feat/daemon-jobs). Already fixed 091fe18: console count assert, update payload. Do not redo.
+
+Failures to investigate, root-cause before any fix, no rerun-as-explanation:
+1. Windows cli schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold: second ask hung 30s, daemon.log existed though ordinary asks must stay cold. Diagnose why daemon started / ask hung. Guard must stay.
+2. macos-intel ai stored_bytes_and_late_totals_in_both_capability_modes: Timeout vs Complete, recorder 100ms cap recurrence. Diagnose only, cap is Jojo ruling, do not raise it.
+3. cli_ask nextest races: concurrent_embedded_processes_publish_distinct_sessions_in_one_root, log_destination_overrides_and_empty_config_falls_through. Per-test process parallelism exposing shared state?
+4. d2_health_survives_recording_faults runs twice ~70s each Windows: identical duplicate or distinct? Report, drop only if proven identical.
+
+maybe trace back git and CI history and see what changed related to that test that could makes it failed now that it didn't in previous fulll green pass.
+
+Windows-native named suites once, quiet mode, pp task --oneshot. report first, don't change anything yet if cause is not 100% clear.

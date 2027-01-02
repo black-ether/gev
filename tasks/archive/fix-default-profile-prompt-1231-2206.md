@@ -55,3 +55,60 @@ All verification was Windows-native at the final revision unless noted.
 One initial full CLI bin run had a transient `a8e_model_add_stored_provider_completes_and_answers` credential-resolution assertion failure; it passed when rerun alone and in the final full bin run, so it was not reproducible. No release build, comprehensive cross-platform verification or CI monitoring was performed, per scope. The task record was archived before the closing commit.
 
 ## Original prompt
+
+
+Follow Flowork. Continue the unfinished configuration unification task in the Gev repository.
+
+Repository: `C:\Users\ncode\scripts\gev`
+Branch: `feat/daemon-jobs`
+Baseline HEAD: `f9f51bd8254c9150212f5b9c620f97cc4e0cc2a3`
+
+The working tree contains uncommitted changes from an interrupted implementation. No commits were created.
+
+Existing task record:
+`tasks/current/fix-default-profile-prompt-1231-2206.md`
+
+**Final objective**
+
+Unify default and named profile configuration. Retire the legacy `ai.toml` profile-resolution path.
+
+The default profile must be an ordinary profile whose only distinction is automatic selection when no profile is specified.
+
+**Before implementation**
+
+- Inspect the existing working-tree diff and task record.
+- Identify completed, incomplete and redundant changes.
+- Reuse valid existing work rather than reimplementing it.
+- Consolidate the existing task record around the final objective.
+
+**Required behavior**
+
+- All profiles use the same loading, validation, resolution, editing and runtime application logic.
+- Migrate legacy profile settings into `profiles/default.toml` without losing or silently overwriting user settings.
+- Retain genuinely global settings separately where necessary.
+- Remove obsolete default-profile branches and legacy resolution machinery.
+- Default and named profiles follow identical system prompt composition rules.
+- Preserve host-specific instructions and command-generation behavior.
+- Configuration display, editing and outbound requests agree.
+- Apply consistent behavior across CLI, daemon and editor.
+
+Prefer removing redundant machinery over adding compatibility layers. Migration must be non-destructive and idempotent.
+
+**Verification**
+
+Check compilation first, since the previous implementation was interrupted.
+
+Add targeted tests for migration, configuration resolution, editing and actual outbound payloads. Run affected local suites once. Investigate failures where necessary.
+
+No comprehensive cross-platform verification, release builds or CI monitoring.
+
+**Boundaries**
+
+- Work exclusively in the Gev repository.
+- Do not modify Gevh.
+- Do not discard existing changes indiscriminately.
+- Do not modify unrelated documentation.
+- Do not terminate unrelated running processes.
+- Complete the existing task record rather than creating another overlapping task.
+
+Commit and push the completed implementation. Report the final configuration architecture, migration behavior, removed legacy paths and remaining dependencies on `ai.toml`.

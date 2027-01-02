@@ -33,3 +33,6 @@ End time: 2026-12-27T20:51:24+08:00
 - None. No product code changed.
 
 ## Original prompt
+
+
+Raise only this test's deadline to 60 s and keep its checks unchanged. Commit it separately and push it with the investigation record. Then measure the same trimming case in a release build and report the time. Don't change product code yet.

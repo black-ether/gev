@@ -43,6 +43,7 @@ End time: 2027-01-02T12:30:04.7549416+08:00
 - No task-owned scratch files or unrelated changes remain.
 
 ## Original prompt
+
 ## Milestone B — Guarded range operations in Gev CLI
 
 ### B1. Inspect, required proof, stale diagnostics and same-file operations

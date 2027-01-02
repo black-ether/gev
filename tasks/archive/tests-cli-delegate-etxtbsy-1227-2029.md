@@ -34,3 +34,26 @@ End time: 2026-12-27T20:37:15+08:00
 - None. WSL clone and temporary logs were removed.
 
 ## Original prompt
+
+
+Fix the recurring Text file busy (ETXTBSY) failure in cli/tests/cli_delegate.rs. It's a test-only change: add a shared helper that retries spawning the copied gev binary up to 10 times, 50 ms apart, only for ETXTBSY. All other errors should fail immediately. Use it wherever these tests launch the copied binary. Don't change product code.
+
+As a one-off exception to Windows-only testing, run the cli_delegate tests repeatedly in WSL on the Linux filesystem, not /mnt/c. Commit separately and push.
+
+from github CI:
+failures:
+
+---- extension_tests::extension_list_is_empty_for_an_absent_or_empty_registry stdout ----
+
+thread 'extension_tests::extension_list_is_empty_for_an_absent_or_empty_registry' (19961) panicked at tests/cli_delegate.rs:758:66:
+called `Result::unwrap()` on an `Err` value: Os { code: 26, kind: ExecutableFileBusy, message: "Text file busy" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    extension_tests::extension_list_is_empty_for_an_absent_or_empty_registry
+
+test result: FAILED. 26 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.02s
+
+other reference 
+"C:\Users\ncode\Downloads\gev-ci-failure-log.md"

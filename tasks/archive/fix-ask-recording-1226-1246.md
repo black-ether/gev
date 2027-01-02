@@ -45,3 +45,18 @@ Windows native only; no WSL/Linux commands run. Each named suite was run once.
 - The `cli_ask` integration target was updated in tree but was outside the fixed verification suite list and was not run on Windows; Linux verification remains separate.
 
 ## Original prompt
+
+
+Fix: -a asks must record to ~/.gev/sessions — implementation prompt for Pi
+Base: feat/parallel-execution at 9ee9e67.
+
+Fix the embedded-ask recording resolution in gev. The defect, from a real run: gev -a "…" on a configuration whose ai.toml sets log_dir = "" produced no log and no warning — the empty string silently disabled recording, and the run is unrecoverable. gev --log -a "…" on the same configuration warned that no log directory is configured. A shell-enabled ask must not be able to lose its log silently.
+The behaviour after this fix:
+An embedded ask with effective SHELL (every -a invocation, or a profile with shell on) records by default. The destination resolves in this order: a non-empty GEV_AI_LOG_DIR, then a non-empty log_dir in ai.toml, then ~/.gev/sessions.
+An empty value counts as unset at every step of that chain. In particular, log_dir = "" no longer disables default recording and no longer produces the "no log directory is configured" state: it falls through to ~/.gev/sessions.
+If the directory still cannot be resolved (no home directory) or the recorder cannot be created, the run warns on stderr — the existing "asking without logging" warning — on the default path too, not only when --log was passed. A shell-enabled ask either records or says why it didn't; it never stays silent.
+--log keeps its current meaning (explicit recording for any ask). Hosts that require opt-in recording (the editor) are unchanged: this fix is scoped to the CLI embedded recording setting (cli/src/recording.rs and, if needed, how it interprets the shared directory resolution — check the other callers of configured_log_dir_with before changing any shared behaviour, and prefer changing the CLI setting layer).
+Update the user-facing text that documents the old behaviour (the log_dir = "" disable instructions in the CLI help) to match.
+Tests: pin the new resolution in the recording setting's unit tests — shell-enabled Cli ask with log_dir = "" resolves to the sessions directory; empty env var is ignored the same way; a non-empty env or config directory still wins; the unresolvable case yields the warning state on the default path, not Off. Update the existing resolution-matrix tests that encode the old silent-Off behaviour rather than working around them.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution on top of 9ee9e67; leave the tree clean; do not push unless asked.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only these suites, once each: the cli crate's tests (the crate containing recording.rs), gev-ai lib, se1_shell, se1_embedded_log, cli_pipes. Report per-suite counts with the runner's own exit codes. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.

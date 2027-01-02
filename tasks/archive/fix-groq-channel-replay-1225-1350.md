@@ -39,3 +39,6 @@ End time: 2026-12-25 13:54:50 +0800
 - Commit is local on `feat/agent-cli-usability`; no push performed.
 
 ## Original prompt
+
+
+leave a task record at the end when you done

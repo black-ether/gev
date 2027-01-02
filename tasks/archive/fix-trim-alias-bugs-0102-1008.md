@@ -52,3 +52,16 @@ Windows native only; default parallel harness; no Linux/macOS builds or tests we
 - None. Working tree was clean before this task; no pre-existing uncommitted changes remain.
 
 ## Original prompt
+
+
+Follow Flowork. Branch feat/edit-native-cli at 05fbc5f. Fix trim alias bugs from evaluation NOT-YET.
+
+B1 alias collision: aliases call_1.. collide sequential real IDs. Pending [call_2, call_3] templates call_1/call_2, exact-ID-first resolution misbinds, both summaries declined silently. Fix: alias prefix trim_1, trim_2... and skip any alias already used as a real ID in the batch/session.
+
+B2 wrong inference: known alias naming a non-presented result gets inferred onto sole presented result, wrong summary replaces it. Fix: never apply summary naming a known result to a different one. Guess only when ID missing or unrecognized AND exactly one result pending.
+
+Also: summary of "..." (unchanged template placeholder) or empty summary must be rejected, full output stays. Add test if missing.
+
+Tests: only necessary — B1 sequential-ID scenario, B2 known-not-pending, placeholder/empty rejection. Windows-native named suites once, cover every test target touched.
+
+Report commits, files, test counts. push when done.

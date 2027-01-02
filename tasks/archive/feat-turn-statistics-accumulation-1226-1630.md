@@ -50,3 +50,20 @@ Windows native only; no WSL/Linux commands, builds, or tests were run.
 - DeepSeek-specific `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` extraction was not added because the recorded DeepSeek logs carry the OpenAI details shape instead; if a future direct-DeepSeek log uses those fields, they can be added to the shared extraction in `ai/src/usage.rs`.
 
 ## Original prompt
+
+
+Turn statistics, v3 Part 2 (accumulation)
+HEAD of feat/parallel-execution
+
+Give the gev session layer a per-turn statistics aggregate and emit it when a turn completes, so a consumer (the CLI summary, Part 3) can show what the turn cost and did. This must work whether or not session recording is on — do not read anything back from the logger.
+What the session accumulates per turn, from data already flowing through it:
+Usage sums from each round's raw provider usage object: input, output, cache-read, cache-write, reasoning, cost. The extraction paths already exist in the research logger's usage aggregator (ai/src/ailog.rs, UsageSums) — share that code (move the extraction to a common home) rather than duplicating the path lists. The same discipline applies: a component exists only if at least one round reported it.
+DeepSeek cache fields: inspect the raw usage object in a recorded DeepSeek session log (under the sessions directory) and check which cache field names it actually carries; if it uses prompt_cache_hit_tokens (and prompt_cache_miss_tokens), add them to the shared extraction — hit tokens count as cache-read. Record what you found in the task record either way.
+Requests (rounds) in the turn; tool calls settled in the turn and how many of them failed (a failure is any settled result that is not a success, including refusals and cancellations).
+Peak prompt tokens: the largest single round's input count in the turn.
+Trims: how many times the outbound trimming path stubbed or dropped content during the turn, and the total bytes dropped. Count at the trimming site; zero trims is a normal value, not an error.
+Turn duration: wall-clock from the turn's first request to its completion.
+Emission: when a turn completes (a round finishes with the model's final answer), emit one turn-summary outcome carrying the aggregate as plain data, following the existing outcomes' precedent so daemon forwarding comes free. Per-turn values reset for the next turn. Fresh input is not stored — it is derived at display as input − cache-read − cache-write.
+Tests: accumulation from synthetic usage objects in each provider dialect (OpenAI details shape, Anthropic shape, top-level cached tokens, and the DeepSeek shape if its fields were added) sums correctly with unreported components absent; a two-round turn emits exactly one summary with the combined totals, the right peak, and the right call/failure counts; a turn whose trimming path fires records the trim count and bytes; a second turn starts from zero.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution; leave the tree clean; do not push unless asked.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only these, once each: gev-ai lib, se1_shell, se1_embedded_log, cli_pipes. Report per-suite counts with the runner's own exit codes. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.

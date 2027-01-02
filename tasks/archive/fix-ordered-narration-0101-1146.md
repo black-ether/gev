@@ -35,3 +35,7 @@ The transport captures order before UI emission batches deltas. Equal frame valu
 - Other test targets and non-Windows platforms were outside the local verification scope. CI, push and merge were not run.
 
 ## Original prompt
+
+
+Follow Fowork.
+Read "C:\Users\ncode\scripts\gev-docs\GEV-ORDERED-NARRATION-HANDOFF.md". Verify its claims against the current code before changing anything, then make the recorder fix as a separate commit on a new branch.

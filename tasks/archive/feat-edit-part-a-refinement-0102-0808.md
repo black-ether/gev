@@ -54,3 +54,10 @@ End time: 2027-01-02 08:19:47 +0800
 - Branch `feat/edit-native-cli` is preserved and pushed with the five refinement commits plus this closing commit.
 
 ## Original prompt
+
+Follow Flowork and PM review.md
+"C:\Users\ncode\scripts\gev-docs\PM review.md"
+refernce:
+"C:\Users\ncode\scripts\gev-docs\EDIT-TOOL-SESSION-STUDY.md"
+"C:\Users\ncode\Desktop\proto"
+commit after each major point in PM review, push when done.

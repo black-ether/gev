@@ -48,3 +48,18 @@ No full workspace suite or CI run was requested; CI was not watched or polled.
 None.
 
 ## Original prompt
+
+
+Slice 8 added daemon agent jobs that queue for the same execution
+permit as client asks. Bug B1: when a client ask takes the permit
+between the scheduler's checks, the scheduler retries immediately
+while holding the job registry lock. It uses a full CPU for the
+whole client turn, and jobs list/cancel/self-cancel block.
+
+Fix: wait for a permit-release notification without holding the
+registry lock, with no lost wakeups, and still respond to daemon
+stop and job cancel. Add a regression test for no busy retry and
+for list/cancel responding during a long client turn.
+
+Run the focused daemon tests. Commit and push once; do not watch
+or poll CI. Report the cause, the change and what was verified. Follow Flowork

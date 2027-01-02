@@ -41,3 +41,46 @@ Windows-native only; base `feat/config-core` at `4680d73` plus this test-only wo
 Push not performed (not authorized by Jojo); CI not dispatched; merge not performed. No production changes.
 
 ## Original prompt
+
+
+Pi prompt — detection test determinism (CI 52339625845)
+Branch: feat/config-core at 4680d73. Hana accepted the fix round subject
+to CI. Full CI run 52339625845: macOS test green, macos-15-intel
+queue-cancelled, exactly one ai-lib failure on each of ubuntu and windows —
+different detection tests (excerpt attached: CI-52339625845-FAILURES.md):
+ubuntu: detection_failure_notes_once_in_stats_line_and_does_not_fail_ask
+  panicked at detection_tests.rs:300 — "failure note in first stats line"
+  (588 passed, 1 failed)
+windows: failed_detection_retries_after_config_identity_change
+  panicked at detection_tests.rs:462 (771 passed, 1 failed)
+Ether Linux run of the same head: ai all targets green. Shape is a timing
+race in the tests: detection result/note arrival is async, assertions assume
+it has landed by a fixed point (first stats line / immediate retry state).
+Under CI load it sometimes hasn't.
+Fix test determinism, not production semantics:
+Poll/wait with a deadline for the detection note/result instead of
+  asserting its presence at a fixed point. The note must still appear
+  exactly once and must not fail the ask.
+Same for the identity-change retry test: wait for the retry attempt/result
+  with a deadline; assert it happens, not that it already happened.
+Audit the other detection tests for the same fixed-point assumption
+  (detected_window_arms_from_round_two..., tagging/switch test,
+  never-blocks test) and make them deterministic the same way.
+No production change unless you find the note can genuinely be lost
+  (not just late) — if so, report that separately before fixing.
+Verification (Windows-native only, named suites once, no WSL/Linux):
+ai lib full, plus run the detection tests repeatedly (e.g. 20 iterations)
+to show stability. Report counts. Commit on feat/config-core; push only
+if Jojo tells you directly. Do not dispatch CI, do not merge.CI run 52339625845 failure excerpt (feat/config-core 4680d73)
+ubuntu test job 161879329799
+test session::detection_tests::detection_failure_notes_once_in_stats_line_and_does_not_fail_ask ... FAILED
+---- session::detection_tests::detection_failure_notes_once_in_stats_line_and_does_not_fail_ask stdout ----
+thread 'session::detection_tests::detection_failure_notes_once_in_stats_line_and_does_not_fail_ask' (13380) panicked at src/session/detection_tests.rs:300:35:
+    session::detection_tests::detection_failure_notes_once_in_stats_line_and_does_not_fail_ask
+test result: FAILED. 588 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.44s
+windows test job 161879330064
+test session::detection_tests::failed_detection_retries_after_config_identity_change ... FAILED
+---- session::detection_tests::failed_detection_retries_after_config_identity_change stdout ----
+thread 'session::detection_tests::failed_detection_retries_after_config_identity_change' (7992) panicked at src\session\detection_tests.rs:462:5:
+    session::detection_tests::failed_detection_retries_after_config_identity_change
+test result: FAILED. 771 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 70.77s follow Flowork.md

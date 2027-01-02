@@ -43,3 +43,9 @@ Windows native only; no WSL/Linux commands, builds, or tests were run. Scratch a
 
 ## Original prompt
 
+
+
+"C:\Users\ncode\Downloads\CMP1-E1-EVALUATION.md" follow flowork and fix these two issues in the previous implemtation:
+F1 — the crate doesn't compile on Unix. local_hhmm's unix block is an if without an else: when localtime_r fails it yields () where a String is required (E0317), so gev-ai builds on neither Linux nor macOS. Pi was Windows-only under your rule, so this is exactly the catch this check exists for. The fix is one line — return the "0000" fallback that path already uses elsewhere.
+
+F2 — cancelling an armed batch silently ends checkpoints for the whole session. The close decision is produced when the armed response arrives (which clears the arm) but finalized only when the batch commits. cancel_native_batch drops the batch uncommitted, close and all — the segment start never advances, and since the fifth-round test is an exact equality, every later round overshoots it. No error, no warning; the segment just grows forever and Part 2 would have nothing to collapse. It needs three conditions (armed round, block present or re-ask miss, cancel before drain), but the failure is permanent and invisible. Correction: make the close transactional with the commit — a batch dropped uncommitted restores the arm — plus a regression test driving exactly that sequence.

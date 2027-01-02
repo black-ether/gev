@@ -99,3 +99,8 @@ Windows-native `cargo test --manifest-path <package>/Cargo.toml --locked --all -
 Windows is the verified platform for this slice. Full cross-platform CI is a separate milestone gate.
 
 ## Original prompt
+
+
+
+
+go ahead a do slice 8 if there's nothing to discuss, follow Flowork procedural.

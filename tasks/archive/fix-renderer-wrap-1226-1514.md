@@ -51,3 +51,17 @@ Additional affected-test check:
 - Linux verification remains separate; no physical interactive TTY resize check was performed (width query compiles on Windows and the width/clipping behavior is covered by unit tests).
 
 ## Original prompt
+
+
+CLI renderer wrap fix — correction prompt
+
+Fix a redraw defect in the embedded CLI live renderer (cli/src/embedded/live.rs), observed live: when a running command's line is wider than the terminal, the line wraps onto several rows, but LiveShared::redraw moves the cursor up by the number of dynamic lines and erases downward — so the erase starts mid-block, and every 100 ms tick leaves another copy of the wrapped line's first row on screen. Short commands render correctly; a ~250-character command at ~120 columns filled the screen with copies of its first row.
+The invariant to establish: a dynamic (still-live) line never wraps. Concretely:
+When a dynamic line's visible width exceeds the terminal width, shorten it so it fits on one row: mark the cut with an ellipsis (…), and keep the line's trailing elapsed/duration suffix visible — cut from the command text, not from the suffix. ANSI escape sequences do not count toward the width and must never be split; count characters, not bytes, and never split a multi-byte character.
+This applies to every dynamic line the renderer draws (execution lines, the thinking line), not only execution lines.
+Settled (committed) lines are unchanged: they print in full, once, and wrapping there is harmless.
+Terminal width comes from the stderr terminal itself (Windows: the console screen-buffer info for the stderr handle; Unix: TIOCGWINSZ on stderr), read on each redraw so a mid-run resize is picked up. When the width cannot be determined, fall back to 80.
+The non-terminal path is untouched: no escape codes, today's diagnostics behaviour.
+One more display change in the same commit — the ask announce format. Everywhere the announce is printed, it changes from gev: asking {Provider} ({model})… to just {Provider} | {model} — no gev: prefix, no parentheses, no ellipsis. The sites: the live renderer's gray announce (cli/src/embedded/live.rs), the shared construction in cli/src/prepare.rs, the embedded path (cli/src/embedded.rs), and the daemon route's diagnostic announces (cli/src/daemon.rs, two sites). The live renderer's version keeps its gray colouring. Tests that pin the old announce text are updated to the new format.
+Tests: the renderer's frame/writer tests gain cases pinning the invariant — a dynamic line longer than the width comes out fitting one row with the ellipsis and the suffix intact; ANSI sequences are not counted or split; a line exactly at the width is left untouched; an unknown width uses the 80-column fallback. Existing renderer tests stay green.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution on top of 44f008f; leave the tree clean; push when you finished.

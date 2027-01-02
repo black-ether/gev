@@ -59,3 +59,32 @@ Moved the original file unchanged to `main.rs`, verified the 61-test leaf list, 
 N/A
 
 ## Original prompt
+
+
+follow flowork.
+Split ai/tests/context_segments.rs (~4,900+ lines) into modules under ai/tests/context_segments/, keeping it one test target named context_segments. Mechanical refactor only: no production code, test renames, behaviour changes, new dependencies, target rename, separate test crates, or merging its support code with se1_shell's.
+
+Before editing: report branch, HEAD, and git status. Preserve all pre-existing modified/untracked files and stage only your split paths. Stop and report if context_segments.rs has uncommitted changes, or if you are on refactor/se1-shell-split with that split unlanded; do not stack this on it. Otherwise create branch refactor/context-segments-split from current HEAD (stop if it already exists), commit each verified slice below locally, and do not push, reset, or rebase.
+
+Capture the baseline first: package name from ai/Cargo.toml, then cargo test -p <pkg> --test context_segments -- --list. Save the sorted leaf test names (strip module prefixes) and count outside the repo for before/after comparison.
+
+Module map (line ranges are from an outline and may have shifted; map by item name/subject):
+- main.rs: mod declarations only.
+- support.rs: L1-442. Stub server, reply builders, config/session helpers, wait helpers, checkpoint/trim-note assertions, events/collapses/notices/summary extractors. Shared statics and env scrubbing live here exactly once.
+- activation.rs: L444-1132. Two boundaries, recording-off stamp scheme, cancelled armed batch, failed segment write, light/no-window sessions, late/early crossing. EnvGuard and ENV_LOCK stay here unless another module needs them, in which case move them to support.rs and say so.
+- proactive_collapse.rs: L1134-1817. Collapse to target, tail protection, fileless segments. Includes tail_protection_two_segment_script.
+- reactive_recovery.rs: L1819-2511. Setup-round helpers, length-rejection recovery, non-length errors, declared-window cases, first-segment tool results, fileless overflow emergency ladder. Includes large_reply_usage and send_maybe_cap.
+- lifecycle.rs: L2514-3231 plus L4676-end. Profile settings, segment retention, changed config, context-management off/flip, session retention, resumed session, failed-turn state. Both cfg variants of set_directory_modified stay here. Assign the tail past L4932 by subject and say where it went.
+- tool_result_trim.rs: L3233-4674. Trim helpers, first presentation/replacement, ranges, decline paths, cancelled/length-rejected/stubbed presentations, trim off, threshold, trimmed-result retention sweep, bypass paths.
+
+Rules: local helpers stay with the tests that use them, not in support.rs. Move #[test]/#[cfg] attributes with their items. Test bodies unchanged; only use lines, pub(crate) visibility, and mod declarations may change. If the compiler forces a body change, keep it minimal and list every one in your report. Search the repo (CI, scripts, docs) for exact context_segments test-path references; update only those that break, and list them.
+
+Slices, committing after each compiles (cargo test -p <pkg> --test context_segments --no-run):
+1. git mv context_segments.rs to context_segments/main.rs, unchanged. Verify test list identical.
+2. Extract support.rs and tool_result_trim.rs.
+3. Extract activation.rs and proactive_collapse.rs.
+4. Extract reactive_recovery.rs and lifecycle.rs, leaving main.rs as declarations only.
+
+Acceptance: final cargo test -p <pkg> --test context_segments passes in full; leaf test names and count identical to baseline; cargo fmt check clean for touched files (report, don't fix, pre-existing failures elsewhere); git diff against base shows no production files and no se1_shell files.
+
+Report: base HEAD, final HEAD, slice commits, final line count per module, test count before/after, commands run with results, any forced body changes, any references updated, and remaining git status with pre-existing files named.

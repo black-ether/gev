@@ -43,3 +43,16 @@ Windows native only; default parallel harness; each named suite run once against
 No task-owned scratch remains. Working tree clean after the closing commit; branch pushed to origin.
 
 ## Original prompt
+
+
+Follow Flowork. Branch feat/edit-native-cli.
+
+1. Schedule tool description rewrite in ai/src/client/protocol.rs:
+"Use this tool for delayed execution, recurring tasks, periodic monitoring, and work that must continue after the current session or terminal closes. Do not implement these tasks using sleep loops, background processes, or external schedulers. For immediate work, use shell directly. Actions: notify the user, run a command for deterministic work, or run an agent prompt when a later turn needs judgment. If the requested feedback channel is unavailable, use gev notify and tell the user; do not silently substitute. Jobs run detached in the submitting directory without a terminal. Agent prompts must be self-contained. Agent turns using stored provider keys require an interval with max_runs. Set max_runs to 1 to run once."
+Keep dialect interpolation where needed. Update tests asserting description.
+
+2. Schedule support in resumed/chat sessions: currently --longer/chat/resume loop never attaches submitter, schedule not advertised there (shell+edit are). Attach submitter in chat loop respecting profile schedule_tool setting and --no-shell, same gates as one-shot. Origin linkage from recorded session.
+
+Tests: only necessary — description contains trigger guidance, chat/resume advertises schedule when allowed, absent when schedule_tool=false or --no-shell. Windows-native named suites once, cover every test target touched.
+
+Report commits, files, test counts. push when done.

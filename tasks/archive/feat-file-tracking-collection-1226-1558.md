@@ -47,3 +47,21 @@ Windows native only (no WSL/Linux commands run; each required suite run once):
 - Scratch verification logs removed; task-owned changes are limited to the commit.
 
 ## Original prompt
+
+
+File tracking, v3 Part 1 (collection)
+Base: HEAD of feat/parallel-execution. 
+
+Track worktree file changes caused by shell executions, per batch, in the gev session layer (so embedded and daemon sessions behave the same). This part is collection, recording, and a new session outcome — no CLI rendering yet (Part 3).
+Mechanism — snapshot deltas around each batch:
+When a batch's first execution is admitted, capture the worktree state of the repository containing the session's working directory; when the batch has fully drained (all results committed), capture it again. The difference is the batch's file changes. Attribution is per batch, never per command — siblings run concurrently and cannot be separated.
+A snapshot is: for tracked files, git diff --numstat HEAD plus git status --porcelain classifications; for untracked files, their existence and line count (count lines directly; a file whose content looks binary — NUL byte in its first chunk — is counted as a file with no line counts). Deltas between the two snapshots give, per file: created, modified, or deleted, with added/removed line counts. Because the delta is between the two snapshots, changes that predate the batch (an already-dirty file) contribute only what the batch itself changed.
+Discovery: git rev-parse --show-toplevel from the working directory. Outside a worktree, or if git is missing or any git invocation fails, tracking is off for that batch — silently. File tracking must never fail, delay beyond its two snapshot points, or alter an execution.
+Renames reported by git count as a deletion plus a creation.
+Outputs of this part:
+A new session outcome carrying the batch's changes as plain data (execution/batch correlation id, and per file: path relative to the repository root, classification, added lines, removed lines, binary flag), emitted once per batch that changed at least one file, after the batch drains. Follow the execution-started outcome's precedent so daemon forwarding comes free.
+A file_changes event with the same payload in the session log, when recording is on.
+Nothing is emitted for a batch that changed no files.
+Tests (skip gracefully if git is unavailable on the machine): in a temp git repository — a batch that creates, modifies, and deletes files yields exactly those classifications and line counts; a parallel batch's changes arrive as one combined delta; a pre-dirtied file contributes only the batch's own delta; a binary file is counted without line counts; a non-repository working directory produces no outcome and no error; an unchanged worktree produces no outcome.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution; leave the tree clean; do not push unless asked.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only these, once each: gev-ai lib, se1_shell, se1_embedded_log, cli_pipes. Report per-suite counts with the runner's own exit codes. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.

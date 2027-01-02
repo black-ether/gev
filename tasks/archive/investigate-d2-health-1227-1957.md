@@ -55,3 +55,30 @@ Code/log assessment:
 - No deterministic reproduction locally (~2,000+ stage iterations across requested and stress runs). If this flake is addressed later, the test-side watchdog margin/design is the place to look; no product fix is justified by current evidence. Scratch logs under `../scratch/gev/d2-health-1227-1957/` were removed as disposable task scratch.
 
 ## Original prompt
+
+
+Follow flowork.
+Investigate the Windows CI failure in d2_health_survives_recording_faults (run 52099159939, head f9c21ab). Read the job log and the test code. Run the test repeatedly on Windows, both alone and with the full suite running in parallel. Report whether it's a test race or a product bug, with evidence. Don't change code yet. Run Windows natively only.
+
+failures:
+
+---- embedded::cases::d2_health_survives_recording_faults stdout ----
+
+thread 'embedded::cases::d2_health_survives_recording_faults' (8536) panicked at D:\a\gev\gev\ai\src\ailog\embedded\state.rs:256:13:
+terminal fault at projection
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'embedded::cases::d2_health_survives_recording_faults' (8536) panicked at D:\a\gev\gev\ai\src\ailog\embedded\state.rs:256:13:
+terminal fault at snapshot
+
+thread 'embedded::cases::d2_health_survives_recording_faults' (8536) panicked at src\..\tests\support\se3_cases.rs:126:9:
+assertion failed: start.elapsed() < Duration::from_secs(10)
+
+
+failures:
+    embedded::cases::d2_health_survives_recording_faults
+
+test result: FAILED. 244 passed; 1 failed; 3 ignored; 0 measured; 0 filtered out; finished in 70.23s
+
+other refernce:
+"C:\Users\ncode\Downloads\gev-ci-failure-log.md"

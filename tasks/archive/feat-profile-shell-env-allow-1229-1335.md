@@ -45,3 +45,12 @@ End time: 2026-12-29 13:45:21 +0800
 - Recorded session state written before this change lacks a persisted allowlist and falls back to the current profile rules on its first resume, then persists them.
 
 ## Original prompt
+
+
+addendum 
+- A per-profile allowlist of exact variable names (for example
+  shell_env_allow) restores what is needed. Empty by default;
+  only user-owned profile config can set it. Resumed sessions
+  keep the environment rules they started with; report if the
+  current design cannot support that.
+start a new flowork task

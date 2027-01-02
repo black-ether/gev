@@ -61,3 +61,47 @@ Windows native only; no WSL/Linux commands, builds, or tests were run. Scratch l
 - Not pushed (not requested).
 
 ## Original prompt
+
+
+Context management Part 2 — collapse
+Implement Part 2 of the context-management design in the gev repo (black-ether/gev), on branch feat/parallel-execution (baseline: Part 1 as accepted at d7545a1 plus the D-1 late-activation correction on top of it; the segment machinery is landed and accepted). This part makes closed segments collapsible in the outbound projection under context pressure, enforces the pins across every removal mechanism, reports collapses, and adds reactive recovery when a provider rejects a request as too long. Profile/settings knobs are Part 3 — the two percentages below are named constants for now, beside Part 1's cadence constants in ai/src/session/segments.rs.
+Trigger and target (constants)
+COLLAPSE_TRIGGER_PERCENT = 50, COLLAPSE_TARGET_PERCENT = 40, of the effective config's declared window (AiConfig.context_window).
+After each completed round, the session compares that round's provider-reported prompt tokens with the window. When usage passes the trigger, collapse engages at the next request build (round boundary). With no declared window, or no reported usage, collapse never engages (the existing byte ladder remains the only guard). Never estimate tokens for the trigger.
+When collapse engages, it collapses closed segments oldest-first until the estimated size lands at or below the target, or nothing collapsible remains. The estimate converts bytes at the session's own current ratio — the last reported prompt tokens over the projected byte size of the request that produced them — applied to each segment's projected byte size. The next round's reported usage corrects any miss; that is expected and needs no compensation logic.
+Collapse is monotonic within a session: once collapsed, a segment stays collapsed. The collapsed set is re-evaluated at each request build from the latest reported usage, and only ever grows.
+What collapse does to the projection
+In build_outbound (after Part 1's checkpoint stripping, before the existing trimming):
+A collapsed segment's history range is replaced by: one user-role message carrying the segment's index entry (the same text Part 1 renders as the segment file's header, path included), followed by the segment's pinned items in their original order (below). Everything else in the range is omitted from the projection. Canonical history is never modified.
+The current, un-closed segment and any history after the last closed segment are never touched. Part 2 needs each closed segment's history index range; Part 1 retained round ranges and the boundary index — extend the retained metadata as needed.
+File-before-collapse (standing ruling): a segment whose segment file was not successfully written (Part 1 marks it file-less) is never collapsed. When collapse engages and reaches such a segment, skip it, continue with newer segments, and warn the user once per such segment: a notice outcome naming the segment's rounds and that it was kept in full because its segment file could not be written. Overflow beyond that is the emergency ladder's job, as today.
+Pins — binding on every removal mechanism
+User messages are never stubbed, collapsed away, or dropped, in any segment, at any pressure.
+The first segment's tool results are pinned the same way (the first segment itself may collapse, but its tool results stay inline alongside its user messages, after its index entry).
+These pins also bind the existing trim ladder (trim_to_fit): its stub step must skip pinned tool results, and its exchange-dropping step must never remove a user message. First establish what the ladder's "complete exchange" unit actually is today; if dropping an exchange can remove a user message, adjust the unit so it cannot. State in the task record what the unit turned out to be and what you changed, if anything.
+Reactive recovery — the provider rejects a request as too long
+Today a provider error of any kind simply ends the turn (the session survives, but the same history is re-sent next ask and rejected again). Add recovery for length rejections specifically:
+Detection. The session receives provider errors as HTTP {status}: {detail} strings (AiEvent::Error). Classify an error as a length rejection iff its text contains, case-insensitively, any of: context_length_exceeded, maximum context length, prompt is too long, too many tokens, input is too long, request too large, reduce the length of the messages. Every other error keeps today's behaviour exactly — no retry, turn ends.
+Recovery, once per round, when a length rejection arrives, before the turn is finished:
+Collapse every eligible closed segment (file-backed; pins bind; the current segment exempt) — not merely down to the proactive target.
+Rebuild the projection, then shorten oversized tool output in it: stub unpinned tool results oldest-first (the ladder's stub form), then cap the largest remaining results — including the newest batch's — with the ladder's existing shortening mechanics. Pins are always exempt. This forced pass runs regardless of the 8 MiB gate; the ladder's normal gated behaviour for ordinary builds is unchanged.
+Redispatch the same request once. No command is re-executed — the retry re-sends the turn's opening request or an already-committed batch exchange. Segment accounting treats the failed attempt and its retry as one round.
+Outcome. Tell the user with a notice: the provider rejected the request as too long, gev compacted the history and retried. If the retry succeeds, the turn continues normally. If it fails with any error, the ordinary error path runs — notice, turn ends, session stays usable. Never more than one retry per round; never loop.
+Record a context_recovery event (error status, segments collapsed, bytes shortened) when recording is on.
+This works with no declared window (detection comes from the error, not the window) and on both dispatch shapes (opening request and follow-up), embedded and daemon alike (it lives in the shared session layer).
+Reporting
+A collapsed recording event per segment collapsed (segment number, round range, path, projected bytes removed), when recording is on.
+A collapse outcome per segment collapsed, carrying its round range and file path. The CLI renders it as a committed gray line in the live renderer and the identical line in the plain display, mirroring Part 1's checkpoint line: collapsed rounds <a>–<b> · saved at <path>. The editor ignores the new outcome, as it does the checkpoint outcome.
+Collapse accounting joins the turn statistics' existing trim accounting: segments collapsed during a turn and the projected bytes they removed are counted, so the turn summary's trim segment reflects collapses alongside ladder trims. Keep the summary's wording composition rules (segments print only when nonzero).
+Tests (all must pass)
+A scripted session (the stub-provider fixtures from Part 1) with a declared window, driven past the trigger: the projection collapses oldest-first and lands at or below the target estimate; the current segment is never collapsed; canonical history and the recording stay complete.
+Pins: at collapse pressure and under forced ladder pressure (stub step and drop step both exercised), user messages and first-segment tool results survive verbatim; no user message is ever dropped by the ladder.
+Required test (standing ruling): a segment whose file write failed is never collapsed — it remains in the projection in full, the warning notice is emitted once, and overflow in that state is handled by the emergency ladder.
+Monotonicity: once collapsed, a segment stays collapsed across later rounds and turns.
+Accounting and display: a collapse during a turn appears in the turn summary's trim segment, the collapsed event is recorded, and the CLI line renders in both display modes.
+No-window and no-usage sessions behave exactly as today.
+Reactive recovery, against a stub provider: (a) the opening request rejected with an OpenAI-shaped context_length_exceeded error, then accepted on retry — the turn completes, the retried body shows collapsed segments and shortened output with user messages intact, and no command ran twice; (b) the same recovery on a follow-up request after a committed batch, its commands not re-run; (c) the retry also rejected — the turn ends with the error notice and the session answers a subsequent ask; (d) a non-length error (401/429) triggers no recovery and no retry; (e) a no-window session recovers the same way.
+Verification scope — read carefully
+Run tests Windows-natively only, each named suite once (gev-ai lib and the integration suites you touch, the gev-cli binary tests). No WSL or Linux runs — Linux verification is done separately by the reviewer. If a test cannot run on Windows, report it as not run and move on; do not spend time on cross-platform investigation.
+Close-out
+Leave a Flowork task record for the run, including the ladder exchange-unit finding. Commit on feat/parallel-execution. Do not push.

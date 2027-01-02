@@ -48,3 +48,12 @@ Windows-native only, quiet, via `pp task --quiet --oneshot` (each named suite ru
 - Task record archived to `tasks/archive/fix-ci-failure-round-0101-1038.md`. Commits pushed: `eff19c3` (investigation record) plus the fix commit (this record).
 
 ## Original prompt
+
+Follow Flowork. Fix round from investigation eff19c3 (tasks/archive/investigation-ci-failures-0101-0222.md), feat/daemon-jobs, push eff19c3 with it.
+
+1. Schedule test stub: /models probe must not consume scripted chat response. Guard stays.
+2. Recorder ordering: session_end flushed before writer done signal — fix ordering, 100ms close cap unchanged.
+3. Logger readiness: raise/await the 100ms budget properly (Jojo approved) so nextest load doesn't drop private log creation. No silent loss.
+4. Drop one identical d2_health_survives_recording_faults copy.
+
+Windows-native named suites once, quiet mode or pp task --oneshot to save context window. Commit and push when done, no CI watch. Report verified + unverified.

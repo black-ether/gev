@@ -55,3 +55,69 @@ Windows native only; no WSL/Linux commands, builds or tests were run. `cargo che
 - No known functional leftovers. The pre-existing untracked file `C：tempusage.txt` was not created or modified by this task and remains untouched. The commit is local on `feat/parallel-execution`; push was not requested. Deviation note: the baseline contained no dedicated binary or invalid-UTF-8 `--file` rejection tests, so two tests were added to pin the preserved messages and exit codes.
 
 ## Original prompt
+
+
+Pi prompt — decouple gev --file from rrg
+Baseline: feat/parallel-execution at 92c0e0b. Work on that branch.
+Reasoning: high. One commit. Flowork task record as usual.
+Goal
+gev --file <path> "…" no longer uses rrg. The file is asked about as
+plain text — exactly today's behaviour when rrg is not found, now
+unconditional and without the stderr notes. The editor's rrg outline
+(tui crate) is untouched; this is the CLI --file path only.
+Current shape (cli/src/document.rs)
+build_file_document snapshots the file bytes; for a source extension
+it locates an rrg binary beside the exe or on PATH, runs
+rrg --json -d 32 on a snapshot temp file, verifies the reported
+hash/total_lines against the snapshot, and builds a structural
+document (outline tree) — degrading to a plain document with a stderr
+note on each failure class. The tree feeds the folded view and the
+Full-policy outline text; cli/src/daemon.rs also renders
+outline_text from it.
+What to remove
+rrg discovery (locate_rrg*, rrg_file_name), the subprocess
+  invocation (both platform variants), outline JSON parsing
+  (RrgSection, RrgOutline, parse_rrg_*, RrgOutcome),
+  structural_doc, the snapshot temp file, and the FNV-1a hash
+  mirror (its only consumer was the contract check).
+The tree field and everything that renders from it:
+  render_outline_text, section-title logic, the covered-line
+  folding in view_text, and outline_text in the daemon assembly.
+  view_text becomes the header plus every line numbered — what it
+  already produces for a plain document.
+All rrg stderr notes. A --file ask is now silent about structure,
+  like a piped document.
+What stays exactly as is
+Snapshot semantics: one read at invocation, binary/NUL and
+  invalid-UTF-8 rejection with the same messages and exit codes,
+  normalize_lines, language = file extension or text.
+Context policies View/Folded/Full and their message assembly —
+  they simply always see the plain document now (Full sends an empty
+  outline plus the source, as it does today without rrg).
+The path-like guard and KNOWN_EXTENSIONS (the guard uses the
+  list; it is no longer an outline-support list — update its comment).
+Piped-document behaviour, help text, daemon route behaviour beyond
+  the outline removal.
+Docs that describe current --file behaviour (e.g.
+  docs/ENGINEERING.md, docs/TECHNICAL.md if they state the rrg
+  contract as current) updated to plain-text; archived checkpoint
+  docs stay as history. Do not touch docs/A9-PLAN.md.
+Tests
+Delete tests for removed machinery (rrg discovery, outline parsing,
+  hash mirror, snapshot temp, structural view/outline rendering).
+Keep/adjust plain-document tests: --file on a source file sends
+  the plain document with no rrg note even when an rrg binary is
+  present beside the exe or on PATH (prove the decoupling — a fake
+  rrg that would fail or emit garbage must not affect the ask).
+Binary/invalid-UTF-8 rejection and piped-document tests unchanged
+  and green.
+Verification scope (standing rule)
+Run tests Windows-natively only, each suite once — no WSL/Linux runs.
+Linux verification is Ether's VM + CI. Enumerate every test target of
+each package you touch (the cli crate has cli_ask, cli_command,
+cli_delegate, cli_model, cli_recovery, cli_setup, se3_embedded,
+cli_pipes, plus the bin suite — do not run a named subset). If a test
+cannot run on Windows or a failure looks Linux-specific, report it as
+not run and move on.
+Report: commit SHA, files changed, lines removed, test results per
+target, and any deviation from this prompt with its reason.

@@ -41,3 +41,17 @@ Windows native only; no WSL/Linux test, build or verification was run. Each name
 - Linux verification remains separate; no physical interactive TTY visual check was performed, with frame and formatter behavior covered by the renderer unit tests.
 
 ## Original prompt
+
+
+Context window, v2 Part 2 (display) — implementation prompt for Pi
+Base: the v1 CLI renderer commit and the v2 Part 1 (config) 
+
+Show context usage in the CLI live renderer's per-round stats line, using the context window that v2 Part 1 resolves onto the effective config.
+Specification:
+When the effective config for the round carries a context window, the stats line gains a final segment:  · [{context}%/{window}]. The context figure is the just-completed round's prompt tokens as a percentage of the window, shown with one decimal (e.g. 7.2%/1.0M). The window is formatted as a compact number only (128k, 1.0M).
+The percentage uses the same colour rule as the rest of the stats line (yellow at 10% or above, green below), per the prototype's single percentage helper.
+The window used for a round is the one in effect for that round's model; if the effective model changes between rounds, the new window applies from that round on.
+When no window is known for the effective model, the segment is omitted and the line is exactly the v1 line. Nothing else in the presentation changes.
+Tests: frame-function tests in the renderer's existing test style — the segment appears with the correct percentage and compact window when a window is known; it is absent when none is known; a round whose model has a different window uses that window. The existing renderer and suite behaviour is otherwise unchanged.
+Follow Flowork: one task record for the change in tasks/current/, moved to tasks/archive/ when done. Commit on feat/parallel-execution; leave the tree clean; do not push unless asked.
+Verification scope — firm rule, no exceptions. Run tests on Windows natively only. Do not run any test, build, or verification under WSL or any Linux environment — Linux verification is handled separately (Ether's VM and CI) and is not part of your work, however relevant it looks. Run only these, once each: the cli crate's tests, gev-ai lib, se1_shell, se1_embedded_log, cli_pipes. Report per-suite counts with the runner's own exit codes. If a named test cannot run on Windows, or a failure looks Linux-specific, report it as not run and move on — do not switch environments to cover it.

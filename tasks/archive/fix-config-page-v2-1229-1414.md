@@ -59,3 +59,71 @@ Windows-native only; no WSL/Linux runs.
 - No docs updated beyond the task record.
 
 ## Original prompt
+
+
+config page v2 fix round (Hana NOT-YET at 0d48304 + one Jojo addition)
+Work on branch feat/config-page-v2 at 0d48304. Five fixes, nothing else. The
+v2 design decisions stand as implemented (TV-guide preview/assign, * marker,
+delete pop-up, filter group headers, no footer legend, detected inline) — do
+not revisit them.
+B1. Gate input below minimum size
+Render guards below 24×10 but key/mouse dispatch has no size gate. At 80×6 the
+delete popup's Yes overlaps the x on [work x]: double-clicking that x opens
+ConfirmDelete, then clicks the invisible Yes — profile deleted while the screen
+shows only "terminal too small". Assign/create/edit are likewise blind.
+Fix: below minimum size, ignore all input except quit. Test: at a sub-minimum
+size, the double-click sequence above deletes nothing; keys other than quit do
+nothing.
+B2. Mouse tab click assigns only on switch success
+Tab click calls switch_profile then unconditionally assigns. If the switch
+fails but assign succeeds, * moves while the page still views/edits the old
+profile and the assign success clears the switch error — wrong-profile writes,
+no signal.
+Fix: assign only when the switch succeeded; on switch failure, surface the
+error and leave assignment untouched. Test both paths.
+B3. Profile tabs overflow
+At narrow widths later tabs, their x, and [+] are unreachable; the viewed
+or assigned profile may be off-screen. Keyboard preview works blind; mouse
+assign/delete/create for overflowed profiles is impossible.
+Fix: scroll or truncate the tab row so the viewed profile, the assigned (*)
+profile, and [+] are always visible and clickable. Keep the current styling.
+B4. Scope resolution must use the pinned allowlist
+set_config pins the first config's shell_env_allow and state persists it,
+but resolve_default_scope filters with turn_config.shell_env_allow; the
+scope caches only after the first shell execution. Switch profile before any
+shell call and the new profile's rules apply, contradicting the resume-stable
+claim. Embedded/daemon resume paths mask it via config overwrite; an
+editor-panel-style config switch does not.
+Fix: scope resolution filters with the pinned allowlist. Test: pin under
+profile A, switch config to profile B before any shell call, first shell scope
+still uses A's allowlist.
+B5. Four legacy fields write ai.toml root under the default tab (Jojo)
+provider, model, system_prompt_extra and context_policy are
+profile-scoped in the settings registry, so editing them under the default tab
+materialises profiles/default.toml — a file default-profile resolution
+ignores. The page currently warns they have no effect there. Jojo's ruling:
+route them properly instead of warning.
+Fix: when the viewed profile is the built-in default, those four settings read
+and write the ai.toml root keys (that is where default resolution reads
+them), show source global, and drop the no-effect warning. Under a named
+profile they keep writing profiles/<name>.toml as now. Unset under default
+removes the root key. gev config list/set/unset follow the same routing for
+the default profile. Never create profiles/default.toml; if one exists from
+the old behaviour, leave it alone.
+Also rename the page label for system_prompt_extra to "System prompt" — on
+the CLI it is the profile's whole system prompt (the built-in CLI prompt is
+blank), so "extra" undersells it. Display label only: the file key stays
+system_prompt_extra everywhere (ai.toml, profile files, gev config
+keys/JSON), so nothing on disk changes.
+Test: set system_prompt_extra under default → lands in ai.toml root, no
+profiles/default.toml created, default resolution picks it up; same for one
+of provider/model; named-profile behaviour unchanged; page renders the
+"System prompt" label while the stored key remains system_prompt_extra.
+Verification
+Windows-native only, no WSL/Linux runs. Run every test target of the affected
+packages once (cargo test per package — ai, cli, tui — not a named subset;
+a named subset hid a red cli_ask target for a whole branch once). Report
+per-package results with the runner's own exit codes. Flowork record in
+tasks/current/, moved to tasks/archive/ when done. Push to
+feat/config-page-v2; do not consolidate — CI and re-evaluation are dispatched
+separately. follow flowork

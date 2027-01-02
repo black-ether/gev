@@ -56,3 +56,28 @@ Windows native only; no WSL/Linux commands, builds or tests were run. Scratch lo
 - No known functional leftovers. Part 3 display work was out of scope and unchanged; the closing commit is on `feat/parallel-execution` and pushed as requested.
 
 ## Original prompt
+
+
+CM Part 3 — settings and retention
+Implement Part 3 of gev's context management in the gev repo (black-ether/gev), on branch feat/parallel-execution (baseline 816b4be; Parts 1–2 and the F1 correction are landed and accepted). This part promotes the context-management constants to configuration and adds segment-file retention. Display work is already complete in Part 2 and is out of scope here.
+Profile knobs
+Four new profile settings, following the established max_parallel_shell_calls path exactly (raw option in ai/src/profile.rs with the strict allowed-keys list updated, validated at profile load, resolved into the effective config, daemon-resolved at dispatch — the value in force for a turn governs that turn, including after a mid-session profile switch):
+checkpoint_activation_percent — integer, default 7. The prompt-usage percent of the declared window at which checkpointing activates.
+checkpoint_interval_rounds — integer, default 5. Rounds between checkpoints once activated.
+collapse_trigger_percent — integer, default 50. Reported prompt usage at or above this percent of the window triggers proactive collapse.
+collapse_target_percent — integer, default 40. Collapse proceeds oldest-first down to about this percent.
+Validation, in the established strict style (an invalid profile fails to load, naming the field): each percent an integer in 1..=99; the interval a positive integer; and one cross-check — collapse_target_percent must be less than collapse_trigger_percent, else the profile is rejected naming both. The session layer reads these from the resolved configuration instead of the Part 1/2 constants in ai/src/session/segments.rs (EARLY_TRIGGER_PERCENT, SEGMENT_ROUNDS, COLLAPSE_TRIGGER_PERCENT, COLLAPSE_TARGET_PERCENT); the constants remain only as the defaults' definition. With no profile setting them, behaviour is byte-for-byte Parts 1–2 as accepted — the existing tests are the proof and must pass unchanged.
+Segment retention (ai.toml)
+A new global setting in ai.toml beside log_dir, parsed strictly (an unrecognised value is a config error):
+segment_retention = "keep" — the default. Segment files are never auto-cleaned.
+segment_retention = "days:N" (N a positive integer) — a startup sweep removes the segment files of sessions whose directory has been inactive (last modified) longer than N days.
+segment_retention = "with-session" — a session's segment files are deleted when that session ends; never while it is live.
+The sweep runs at startup in the shared session setup, so every route (CLI, daemon, editor) inherits it. It judges eligibility by the session directory's last-modified time, removes only the segment files (never the session's logs or anything else), and never touches the sweeping process's own live sessions. Under keep no sweep runs at all.
+Tests
+Each knob demonstrably changes behaviour: a lower activation percent activates checkpointing earlier against the stub provider; a different interval changes the cadence; lower trigger/target percents move where collapse engages and stops. Defaults reproduce the accepted behaviour (existing suites unchanged).
+Validation: out-of-range percent, non-positive interval, days:0, an unknown retention string, and target ≥ trigger each fail with a clear error naming the setting.
+Retention: under days:N, an old inactive session's segment files are removed and its logs remain; a recent session's files are untouched; the process's own live session is exempt. Under with-session, a session's segment files are gone after it ends. Under keep, nothing is ever removed.
+Verification scope — read carefully
+Run tests Windows-natively only, each named suite once (gev-ai lib, context_segments, ai_session, se1_shell, se1_embedded_log, cli_pipes, the CLI binary, and a cargo check of the editor crate if it is touched). No WSL or Linux runs — Linux verification is done separately by the reviewer. If a test cannot run on Windows, report it as not run and move on.
+Close-out
+Leave a Flowork task record for the run: files changed, how each part was implemented, the verification evidence (commands and counts), anything not run, leftovers. Commit on feat/parallel-execution. and push when completed the task.

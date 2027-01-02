@@ -66,3 +66,92 @@ This is the known pre-existing `interrupt_guard_restores_the_previous_handler` W
 - No interactive `gev config` page or editor/gevh settings-page work was in scope for this follow-up.
 
 ## Original prompt
+
+
+Follow Flowork
+
+config follow-up: context window, timeout, recording, temperature, display defaults
+
+Seven items on top of the settings core. All new settings go
+through the registry in ai/src/settings.rs — no parallel
+definitions. No new dependencies.
+
+1. Context window: setting + lazy auto-detection
+Checkpoint/collapse only arm when a context window is declared for
+the profile's provider+model ([[models]] in ai.toml); today that
+needs hand-editing, so compaction silently never runs.
+New setting context_window (Model group, Int ≥ 1024), scoped
+  to the profile's current provider+model pair. set writes or
+  updates that pair's [[models]] entry in ai.toml (span-edit,
+  comments preserved); unset removes the entry. list shows
+  the value and source: (declared), (detected), or
+  (not declared).
+Lazy detection: when a session starts with no declared window,
+  fire a /models fetch alongside round 1 — never block the
+  first answer on it. Parse, in order: entry context_length,
+  max_model_len, top_provider.context_length. For Ollama
+  endpoints also /api/show (trained) and /api/ps (loaded);
+  effective window is the min of what is known. On success:
+  arm checkpoint/collapse from the next round, and cache by
+  writing the [[models]] entry with a # detected <date>
+  comment. On failure or absent field: stay inactive, note once
+  in the stats line, retry next session.
+Never guess a fallback window. A manual entry always wins and
+  is never overwritten by detection.
+Detection failure must not fail the ask. Detection writes must
+  not race a concurrent config set (same locked transaction).
+2. Inactive note once
+config list repeats [inactive: no declared context_window …]
+on all six Context rows. Print it once at group level; rows stay
+clean. Same for any frontend rendering these states.
+3. Default-profile system prompt warning
+turn_system applies system_prompt_extra only for named
+profiles, so a value in materialised profiles/default.toml
+silently does nothing. config set/list under default must
+warn that the system prompt only takes effect in a named profile.
+Do not change the composition rule itself.
+4. Shell timeout setting
+shell_timeout_seconds (Shell group, Int 1–86400, default 300,
+replacing the DEFAULT_SHELL_TIMEOUT_S constant as the source).
+Profile value flows to every shell execution path (embedded,
+daemon, editor preview where applicable). Timeout observation
+text unchanged.
+5. Recording switch
+Profile setting recording (Pick on/off, default on) plus
+--no-log per-ask flag overriding it. Recording decouples from
+the shell route: shell-on + recording-off runs tools and writes
+no session log; --log forces recording on for one ask.
+--quiet receipt omits the log path when nothing was recorded.
+Resume/--longer behaviour for unrecorded sessions unchanged
+(they simply have nothing to resume).
+6. Temperature
+Profile setting temperature (Model group, 0–2, unset by
+default). Unset sends nothing — request bytes identical to today.
+Set sends temperature in the chat request on every route
+(embedded, daemon, editor). Registry needs a float kind or a
+validated text kind; pick the smaller change and note it.
+7. Markdown/quiet defaults
+Profile settings markdown (Pick on/off, default on) and
+quiet (Pick on/off, default off). --raw/--quiet flags
+override per invocation; add --markdown/--no-quiet only if
+needed to override a profile default back. Pipes/redirects/
+NO_COLOR behaviour unchanged.
+Tests
+Per item: registry parity still holds; set/unset round-trips;
+context-window detection against stub /models (each field
+variant, absent field, fetch failure, manual entry not
+overwritten, cache written with comment, arms from round 2);
+Ollama min(trained, loaded) via stub; inactive note appears
+once; default-profile warning; timeout reaches execution
+(short timeout kills a sleep, observation names it); recording
+off writes no log while shell still runs, --no-log/--log
+override both ways; temperature absent-by-default byte-identical
+request, present when set; markdown/quiet defaults + flag
+override.
+Run on Windows, once each: ai lib suite, cli bin suite, and every
+cli test target — cli_ask, cli_command, cli_delegate, cli_model,
+cli_pipes, cli_recovery, cli_setup, se3_embedded. Report counts
+per target and any failure verbatim; the se3
+interrupt_guard_restores_the_previous_handler timing failure is
+known pre-existing at baseline 05c10d5 — name it as such if it
+recurs, anything else is new until shown otherwise.

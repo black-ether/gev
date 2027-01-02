@@ -30,3 +30,6 @@ End time: 2026-12-27T20:21:19+08:00
 - None.
 
 ## Original prompt
+
+
+Raise only the watchdog deadline in d2_health_survives_recording_faults from 10 s to 60 s. Make its failure message say which stage it was waiting on. Keep product code and the other checks unchanged. Commit separately, then push it with the investigation record.

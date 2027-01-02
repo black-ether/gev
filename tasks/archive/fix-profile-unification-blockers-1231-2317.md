@@ -47,3 +47,14 @@ Initial regression/full runs exposed test expectations that needed updating for 
 No release build, cross-platform verification or CI monitoring was performed, per scope. No code docs outside the task record were modified. Remaining uncommitted changes: none after the closing commit.
 
 ## Original prompt
+
+
+Follow Flowork. Fix config unification blockers at 7752020 on feat/daemon-jobs.
+
+B1 Legacy resurrection: migrate_legacy_default_profile runs every load, legacy state pick never consumed, conflicting ai.toml keys kept. Delete/recreate default, blank create, or clearing provider/model/prompt is undone next load. Fix with durable migration-done marker and/or consuming legacy state pick + root keys once represented or explicitly cleared. Cleared settings must stay cleared; explicit profile values still win; no user settings lost silently. Tests: delete/recreate default stays blank, clear provider/model/prompt stays cleared, conflict case, idempotent second load.
+
+B2 Shell default-on: apply inside shared resolver, remove host patches. Editor session-only pick and profile create --from must not freeze shell=false for profiles omitting shell; explicit shell=false still honoured everywhere. Tests both paths incl --from default.
+
+B3 Default deletion surfaces agree: CLI rm warning truthful for default (virtual empty resolves, asks continue), config UI allows deleting unassigned default like CLI.
+
+Windows-native named suites once, quiet mode, pp task --oneshot for tests. Commit push, no CI watch. Report verified.

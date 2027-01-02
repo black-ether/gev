@@ -52,3 +52,6 @@ Test log:
 - The manual test results are historical observations at the recorded revisions; no test script was retained in the repository.
 
 ## Original prompt
+
+
+guide me how to test the native tool call  implememtaion based on recent task record, i'm on windows, let's try pwsh and git bash, guide me one step at time don't spit out everything at once
