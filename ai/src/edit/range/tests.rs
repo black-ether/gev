@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::EditArguments;
+use crate::client::{Destination, EditArguments};
 use crate::temp::TestDir;
 use serde_json::{json, Value};
 use std::fs;
@@ -456,16 +456,160 @@ fn move_rejects_no_op_inside_and_distinct_targets() {
     fs::write(dir.join("other"), "other\n").unwrap();
     call["destination"] = json!({"path":"other", "before":1, "anchor":"other"});
     let message = refused(&dir, call.clone(), "cross_file_move", false);
-    assert!(
-        message.contains("only within one file") && message.contains("After it succeeds, delete")
-    );
-    call["op"] = json!("copy");
-    refused(&dir, call.clone(), "cross_file_copy", false);
+    assert!(message.contains("only within one file"));
+    assert!(message.contains("call copy and wait for success"));
+    assert!(message.contains("original source range with its original fingerprint"));
     assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "other\n");
 
     fs::hard_link(dir.join(FILE), dir.join("hardlink")).unwrap();
     call["destination"]["path"] = json!("hardlink");
+    refused(&dir, call.clone(), "hardlink_alias", false);
+    call["op"] = json!("copy");
     refused(&dir, call, "hardlink_alias", false);
+    assert_eq!(
+        fs::read_to_string(dir.join("hardlink")).unwrap(),
+        "first\nA\nB\nend\n"
+    );
+}
+
+#[test]
+fn cross_file_copy_preserves_raw_bytes_and_assigns_only_required_separators() {
+    for (source, range, dest, before, anchor, expected, result, note) in [
+        (
+            "\u{feff}A\r\nB\nsuffix\r\n",
+            (1, 2, "A", "B"),
+            "first\nlast\r\n",
+            2,
+            "last",
+            "first\nA\r\nB\nlast\r\n",
+            (2, 3),
+            None,
+        ),
+        (
+            "first\ntail",
+            (2, 2, "tail", "tail"),
+            "front\r\nlast\r\n",
+            2,
+            "last",
+            "front\r\ntail\r\nlast\r\n",
+            (2, 2),
+            Some("CRLF separator after"),
+        ),
+        (
+            "tail",
+            (1, 1, "tail", "tail"),
+            "front\nlast",
+            3,
+            "last",
+            "front\nlast\ntail",
+            (3, 3),
+            Some("LF separator before"),
+        ),
+        (
+            "tail",
+            (1, 1, "tail", "tail"),
+            "",
+            1,
+            "",
+            "tail",
+            (1, 1),
+            None,
+        ),
+        (
+            "tail",
+            (1, 1, "tail", "tail"),
+            "\u{feff}",
+            1,
+            "",
+            "\u{feff}tail",
+            (1, 1),
+            None,
+        ),
+    ] {
+        let dir = fixture(source);
+        let path = dir.join(FILE);
+        let other = "destination.txt";
+        fs::write(dir.join(other), dest).unwrap();
+        let (start, end, first, last) = range;
+        let proof = token(&dir, start, end, first, last);
+        let mut call = mutation("copy", start, end, &proof);
+        call["destination"] = json!({"path":other, "before":before, "anchor":anchor});
+
+        // Copy requires read access to its source, even for a later relocation.
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        let outcome = apply(&dir, call);
+        fs::set_permissions(&path, permissions).unwrap();
+        let success = outcome.result.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(fs::read_to_string(dir.join(other)).unwrap(), expected);
+        let applied = success.applied.unwrap();
+        assert_eq!(applied.before, dest.as_bytes());
+        assert_eq!(applied.after, expected.as_bytes());
+        assert_eq!(outcome.details.role, Some("destination"));
+        if let Some(note) = note {
+            assert!(success.message.contains(note), "{}", success.message);
+        }
+        let proof = outcome.details.result.unwrap();
+        assert_eq!((proof.coordinates.start, proof.coordinates.end), result);
+        assert!(success
+            .message
+            .contains(&format!("Destination fingerprint {}", proof.fingerprint)));
+        let mut verify = inspect_call(result.0, result.1, first, last);
+        verify["source"]["path"] = json!(other);
+        assert_eq!(
+            apply(&dir, verify).details.result.unwrap().fingerprint,
+            proof.fingerprint
+        );
+    }
+}
+
+#[test]
+fn cross_file_copy_rechecks_both_snapshots_after_staging() {
+    let source = "header\nblock\n";
+    let destination = "anchor\nfooter\n";
+    let other = "destination.txt";
+    for (changed_file, changed_bytes) in [(FILE, "edited\nblock\n"), (other, "anchor\nedited\n")] {
+        let dir = fixture(source);
+        fs::write(dir.join(other), destination).unwrap();
+        let proof = token(&dir, 2, 2, "block", "block");
+        let mut call = mutation("copy", 2, 2, &proof);
+        call["destination"] = json!({"path":other, "before":1, "anchor":"wrong anchor"});
+        refused(&dir, call.clone(), "destination_anchor_mismatch", false);
+        assert_eq!(fs::read_to_string(dir.join(other)).unwrap(), destination);
+        call["destination"]["anchor"] = json!("anchor");
+        let EditArguments::Range(edit) = decode(&call).unwrap() else {
+            panic!("expected a range edit");
+        };
+        let outcome = edit.apply_with(Some(dir.path()), || {
+            assert!(fs::read_dir(dir.path()).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gev-edit-")
+            }));
+            fs::write(dir.join(changed_file), changed_bytes).unwrap();
+        });
+        let message = outcome.result.unwrap_err();
+        assert!(
+            message.contains(changed_file) && message.contains("changed during the edit"),
+            "{message}"
+        );
+        assert_eq!(outcome.details.failure, Some("changed_during_edit"));
+        assert!(outcome.details.role.is_none());
+        for (file, original) in [(FILE, source), (other, destination)] {
+            let expected = if file == changed_file {
+                changed_bytes
+            } else {
+                original
+            };
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 #[test]

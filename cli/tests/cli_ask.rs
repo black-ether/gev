@@ -351,7 +351,10 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
         let description = edit["function"]["description"].as_str().unwrap();
         assert!(description.contains("check any closest block before copying old from it"));
         assert!(description.contains("Use move only within one file."));
+        assert!(description.contains("Copy can use the same file or a different existing file."));
         assert!(description.contains("call copy and wait for success, then call delete on the original source range with its original fingerprint"));
+        assert!(description.contains("verify it before deleting"));
+        assert!(description.contains("without repeating the successful copy"));
         assert!(edit["function"]["description"].as_str().unwrap().contains(
             r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#,
         ));
@@ -584,6 +587,154 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
         assert!(diff.contains("\n+A\n+B\n"), "{diff}");
         assert!(!diff.contains('\r'), "{diff}");
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_cross_file_relocation_records_independent_copy_and_delete_results() {
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    const SOURCE: &[u8] = b"head\nA\r\nB";
+    const DESTINATION: &[u8] = b"before\r\nafter\r\n";
+    const COPIED: &[u8] = b"before\r\nA\r\nB\r\nafter\r\n";
+    const CASES: [&str; 3] = ["relocated", "blocked", "stale"];
+
+    fn file(case: &str, side: &str) -> String {
+        format!("{case}-{side}.txt")
+    }
+
+    fn check_bytes(work: &Path, case: &str, source: &[u8], destination: &[u8]) {
+        assert_eq!(fs::read(work.join(file(case, "source"))).unwrap(), source, "{case}");
+        assert_eq!(fs::read(work.join(file(case, "destination"))).unwrap(), destination, "{case}");
+    }
+
+    fn edit(index: usize, id: &str, arguments: Value) -> Value {
+        let mut call = shell_call(index, id, &arguments.to_string());
+        call["function"]["name"] = "edit".into();
+        call
+    }
+
+    let original = format!("rf1.2.{}", &gev_ai::ailog::sha256_hex(b"A\r\nB")[..32]);
+    let copied = format!("rf1.2.{}", &gev_ai::ailog::sha256_hex(b"A\r\nB\r\n")[..32]);
+    let source = |case| json!({
+        "path":file(case, "source"), "start":2, "end":3, "fingerprint":original
+    });
+    let destination = |case| json!({
+        "path":file(case, "destination"), "before":2, "anchor":"after"
+    });
+    let inspect_and_move = native_shell_reply(&[
+        edit(0, "inspect-source", json!({
+            "op":"inspect", "source":{"path":file("relocated", "source"), "start":2, "end":3, "first":"A", "last":"B"}
+        })),
+        edit(1, "move-cross-file", json!({
+            "op":"move", "source":source("relocated"), "destination":destination("relocated")
+        })),
+    ]);
+    let copies: Vec<_> = CASES.iter().enumerate().map(|(index, case)| {
+        edit(index, &format!("copy-{case}"), json!({
+            "op":"copy", "source":source(case), "destination":destination(case)
+        }))
+    }).collect();
+    let deletes: Vec<_> = CASES.iter().enumerate().map(|(index, case)| {
+        edit(index, &format!("delete-{case}"), json!({"op":"delete", "source":source(case)}))
+    }).collect();
+    let mut replies = [
+        inspect_and_move, native_shell_reply(&copies), native_shell_reply(&deletes), sse_reply(REPLY),
+    ].into_iter();
+    let work = Arc::new(OnceLock::<PathBuf>::new());
+    let stub_work = work.clone();
+    let mut round = 0;
+    let stub = start_stub_with_response(move || replies.next().expect("unexpected request"), move || {
+        let work = stub_work.get().unwrap();
+        match round {
+            1 => check_bytes(work, "relocated", SOURCE, DESTINATION),
+            2 => {
+                for case in CASES {
+                    check_bytes(work, case, SOURCE, COPIED);
+                }
+                let blocked = work.join(file("blocked", "source"));
+                let mut permissions = fs::metadata(&blocked).unwrap().permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(blocked, permissions).unwrap();
+                fs::write(work.join(file("stale", "source")), b"head\nA\r\nchanged").unwrap();
+            }
+            _ => {}
+        }
+        round += 1;
+    });
+    let home = shell_home(&stub);
+    let logs = home.root.join("relocation-logs");
+    let work_dir = home.root.join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    for case in CASES {
+        fs::write(work_dir.join(file(case, "source")), SOURCE).unwrap();
+        fs::write(work_dir.join(file(case, "destination")), DESTINATION).unwrap();
+    }
+    let blocked = work_dir.join(file("blocked", "source"));
+    let original_permissions = fs::metadata(&blocked).unwrap().permissions();
+    work.set(work_dir.clone()).unwrap();
+    let output = shell_command(
+        &home, &["--no-shell", "question"], &[("GEV_AI_LOG_DIR", logs.as_path())],
+    ).stdin(std::process::Stdio::null()).output().unwrap();
+    fs::set_permissions(blocked, original_permissions).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(stub.dropped(), 0);
+    check_bytes(&work_dir, "relocated", b"head\n", COPIED);
+    check_bytes(&work_dir, "blocked", SOURCE, COPIED);
+    check_bytes(&work_dir, "stale", b"head\nA\r\nchanged", COPIED);
+
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 4);
+    let follow: Value = serde_json::from_str(&bodies[3]).unwrap();
+    let result = |id: &str| {
+        follow["messages"].as_array().unwrap().iter().find(|row| row["tool_call_id"] == id)
+            .unwrap()["content"].as_str().unwrap()
+    };
+    assert!(result("inspect-source").contains(&original));
+    let refusal = result("move-cross-file");
+    assert!(refusal.contains("Move works only within one file") && refusal.contains("Nothing written"));
+    assert!(refusal.contains("call copy and wait for success") && refusal.contains("verify it before deleting"));
+    let copy = result("copy-relocated");
+    assert!(copy.contains(&format!("Destination fingerprint {copied}")));
+    assert!(copy.contains("original source coordinates and fingerprint"));
+    assert!(copy.contains("CRLF separator after") && !copy.contains(&original));
+    assert!(result("delete-blocked").contains("read-only"));
+    assert!(result("delete-stale").contains("Source fingerprint mismatch"));
+
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let rows: Vec<Value> = fs::read_to_string(dirs[0].join("events.jsonl")).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let settled = |id: &str| rows.iter()
+        .find(|row| row["kind"] == "native_result" && row["provider_call_id"] == id).unwrap();
+    assert_eq!(settled("move-cross-file")["range_edit"]["failure"], "cross_file_move");
+    assert_eq!(settled("delete-blocked")["status"], "refused");
+    assert_eq!(settled("delete-stale")["range_edit"]["failure"], "source_fingerprint_mismatch");
+    let direct: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
+    assert_eq!(direct.len(), 4);
+    for case in CASES {
+        let id = format!("copy-{case}");
+        let event = direct.iter().find(|row| row["provider_call_id"] == id).unwrap();
+        let supplied = file(case, "destination");
+        assert_eq!(event["supplied_path"], supplied);
+        assert_eq!(event["range_edit"]["source_path"], file(case, "source"));
+        assert_eq!(event["range_edit"]["role"], "destination");
+        assert_eq!(event["range_edit"]["result"]["fingerprint"], copied);
+        assert_eq!(event["invocation_id"], settled(&id)["invocation_id"]);
+        assert_ne!(event["invocation_id"], settled(&format!("delete-{case}"))["invocation_id"]);
+        assert_eq!(event["before_sha256"], gev_ai::ailog::sha256_hex(DESTINATION));
+        assert_eq!(event["after_sha256"], gev_ai::ailog::sha256_hex(COPIED));
+        let diff = fs::read_to_string(dirs[0].join(event["payload"].as_str().unwrap())).unwrap();
+        assert!(diff.starts_with(&format!("--- {supplied}\n+++ {supplied}\n")), "{diff}");
+        assert!(diff.contains("\n+A\n+B\n"), "{diff}");
+    }
+    let delete = direct.iter().find(|row| row["provider_call_id"] == "delete-relocated").unwrap();
+    assert_eq!(delete["supplied_path"], file("relocated", "source"));
+    assert_eq!(delete["invocation_id"], settled("delete-relocated")["invocation_id"]);
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

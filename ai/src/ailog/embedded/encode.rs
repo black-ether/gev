@@ -307,7 +307,7 @@ fn schema_key(s: &str) -> bool {
             | "write_ordinal" | "supplied_path" | "resolved_path" | "replacement_count"
             | "before_bytes" | "after_bytes" | "before_sha256" | "after_sha256"
             | "range_edit" | "op" | "source_path" | "source_start" | "source_end"
-            | "destination_before" | "result" | "start" | "end" | "fingerprint"
+            | "destination_path" | "destination_before" | "result" | "start" | "end" | "fingerprint"
             | "line_count" | "byte_count" | "failure" | "source_search" | "correction_offered"
             | "tool"
             | "artifact_status" | "artifact" | "path" | "persisted_bytes"

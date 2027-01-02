@@ -86,6 +86,9 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
     })
 }
 
+pub(crate) const RELOCATION_GUIDANCE: &str =
+    "For a cross-file relocation, call copy and wait for success, then call delete on the original source range with its original fingerprint. If the destination may have changed since the copy, verify it before deleting. If delete is refused, resolve its failure without repeating the successful copy.";
+
 /// The native edit tool on an opted-in embedded CLI turn.
 fn edit_tool_declaration() -> serde_json::Value {
     serde_json::json!({
@@ -93,9 +96,9 @@ fn edit_tool_declaration() -> serde_json::Value {
         "function": {
             "name": EDIT_TOOL_NAME,
             "description": format!(
-                "Edit one existing file. Omit op or use replace for exact replacements. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, check any closest block before copying old from it, or reread the relevant lines. Example: {EDIT_FORMAT_EXAMPLE}\n\
+                "Apply a guarded edit that writes at most one existing file. Omit op or use replace for exact replacements. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, check any closest block before copying old from it, or reread the relevant lines. Example: {EDIT_FORMAT_EXAMPLE}\n\
                  For a guarded line range, use inspect with source.path, start, end, and the exact first and last lines, excluding their endings and the file BOM. Check the preview before mutating. Read more source context if the preview is insufficient. Supply source.path, start, end and the returned fingerprint for move, copy, delete and replace_range. Supply new for replace_range. Range calls handle one operation at a time.\n\
-                 For move and copy, supply destination with the exact anchor and the before line in the original file. Use move only within one file. Copy currently also requires one file. For a cross-file relocation, once cross-file copy is available, call copy and wait for success, then call delete on the original source range with its original fingerprint. The fingerprint returned by copy describes the destination. Earlier shell calls and schedule submissions settle before any edit call. Later shell calls see committed changes."
+                 For move and copy, supply destination with the exact anchor and the before line in the original destination file. Use move only within one file. Copy can use the same file or a different existing file. {RELOCATION_GUIDANCE} The fingerprint returned by copy describes the destination. Earlier shell calls and schedule submissions settle before any edit call. Later shell calls see committed changes."
             ),
             "parameters": {
                 "type": "object",
@@ -145,7 +148,7 @@ fn edit_tool_declaration() -> serde_json::Value {
                         "additionalProperties": false,
                         "description": "Required for move and copy.",
                         "properties": {
-                            "path": {"type": "string", "description": "The existing destination file. Use the same file as source."},
+                            "path": {"type": "string", "description": "The existing destination file. Move requires the source file. Copy also accepts a different file."},
                             "before": {"type": "integer", "minimum": 1, "description": "Insert before this original 1-based line. Use line count plus one to append."},
                             "anchor": {"type": "string", "description": "Exact full text at before, excluding its ending and file BOM. For append use the current last line, or an empty string for an empty file."}
                         }

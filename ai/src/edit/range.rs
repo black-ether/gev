@@ -6,18 +6,18 @@ mod tests;
 
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserializer as _, Serialize};
 
 use super::diagnostic::{escaped, refusal};
 use super::evidence::normalized;
-use super::target::{DestinationTarget, Snapshot};
+use super::target::{CommitGuard, DestinationTarget, Snapshot};
 use super::{dominant_ending, normalize, utf8, write_replacement, AppliedEdit, Splicer};
 use crate::ailog::sha256_digest;
 use crate::client::{
-    Destination, EditArguments, NativeArguments, NativeCall, RangeEdit, RangeOperation,
+    EditArguments, NativeArguments, NativeCall, RangeEdit, RangeOperation, RELOCATION_GUIDANCE,
 };
 use recovery::{destination_slot, verify_source, RangeRefusal};
 
@@ -50,6 +50,8 @@ pub(crate) struct RangeDetails {
     op: Option<&'static str>,
     #[serde(flatten)]
     source: Option<RecordedSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     destination_before: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,6 +224,12 @@ fn range_digest(bytes: &[u8]) -> [u8; 16] {
 
 impl RangeEdit {
     fn details(&self) -> RangeDetails {
+        let destination = match &self.operation {
+            RangeOperation::Move { destination, .. } | RangeOperation::Copy { destination, .. } => {
+                Some(destination)
+            }
+            _ => None,
+        };
         RangeDetails {
             op: Some(self.operation.name()),
             source: Some(RecordedSource {
@@ -229,11 +237,8 @@ impl RangeEdit {
                 source_start: self.source.start,
                 source_end: self.source.end,
             }),
-            destination_before: match &self.operation {
-                RangeOperation::Move { destination, .. }
-                | RangeOperation::Copy { destination, .. } => Some(destination.before),
-                _ => None,
-            },
+            destination_path: destination.map(|slot| slot.path.clone()),
+            destination_before: destination.map(|slot| slot.before),
             ..RangeDetails::default()
         }
     }
@@ -267,7 +272,7 @@ impl RangeEdit {
             end: self.source.end,
         };
         if let RangeOperation::Inspect { first, last } = &self.operation {
-            let target = Snapshot::read_for_inspect(path, base)?;
+            let target = Snapshot::read_only(path, base)?;
             let lines = read_lines(&target)?;
             let (message, proof) = inspect(&lines, requested, first, last, path)?;
             details.result = Some(proof);
@@ -276,10 +281,19 @@ impl RangeEdit {
                 applied: None,
             });
         }
-        let target = Snapshot::read(path, base)?;
-        let lines = read_lines(&target)?;
+        let source = if matches!(
+            self.operation,
+            RangeOperation::Move { .. } | RangeOperation::Copy { .. }
+        ) {
+            Snapshot::read_only(path, base)?
+        } else {
+            Snapshot::read(path, base)?
+        };
+        let lines = read_lines(&source)?;
         let text = lines.text;
         let shown_source = shown_path(path);
+        let mut destination_snapshot = None;
+        let mut alias = None;
 
         let (plan, mut message) = match &self.operation {
             RangeOperation::Inspect { .. } => unreachable!("inspect settled above"),
@@ -313,14 +327,33 @@ impl RangeEdit {
             | RangeOperation::Copy { proof, destination } => {
                 let span = verify_source(&lines, requested, proof)?;
                 let moving = matches!(self.operation, RangeOperation::Move { .. });
-                let alias = same_target(&target, destination, base, moving)?;
-                let offset = destination_slot(&lines, destination)?;
+                let other_lines;
+                let placement = match source.destination(&destination.path, base)? {
+                    DestinationTarget::Same(path) => {
+                        alias = Some(path);
+                        &lines
+                    }
+                    DestinationTarget::Hardlink => return Err(RangeRefusal::new(
+                        "hardlink_alias",
+                        "Source and destination are distinct hardlink entries for one file. Resolve the paths before retrying or using copy then delete.",
+                    )),
+                    DestinationTarget::Distinct(_) if moving => return Err(RangeRefusal::new(
+                        "cross_file_move",
+                        &format!("Move works only within one file. {RELOCATION_GUIDANCE}"),
+                    )),
+                    DestinationTarget::Distinct(other) => {
+                        let snapshot = destination_snapshot.insert(other.snapshot()?);
+                        other_lines = read_lines(snapshot)?;
+                        &other_lines
+                    }
+                };
+                let offset = destination_slot(placement, destination)?;
                 if moving {
                     check_move_slot(requested, destination.before)?;
                 }
-                let mut plan = Mutation::new(text, if moving { 2 } else { 1 });
-                plan.alias = Some(alias);
-                let separators = plan.insert(&lines, span, offset, moving);
+                let mut plan = Mutation::new(placement.text, if moving { 2 } else { 1 });
+                let copied = &text.as_bytes()[span.clone()];
+                let separators = plan.insert(placement, copied, offset, moving.then_some(span));
                 let verb = if moving { "Moved" } else { "Copied" };
                 let Coordinates { start, end } = requested;
                 let shown_destination = shown_path(&destination.path);
@@ -329,12 +362,9 @@ impl RangeEdit {
             }
         };
 
-        let Mutation {
-            splicer,
-            surviving,
-            alias,
-        } = plan;
+        let Mutation { splicer, surviving } = plan;
         let (after, spans) = splicer.finish();
+        let cross_file = destination_snapshot.is_some();
         let proof = if surviving.is_empty() {
             None
         } else {
@@ -343,20 +373,36 @@ impl RangeEdit {
         };
         if let Some(proof) = &proof {
             let Coordinates { start, end } = proof.coordinates;
-            let _ = write!(
-                message,
-                " Result lines {start}–{end}. Fingerprint {}.",
-                proof.fingerprint
-            );
+            if cross_file {
+                let _ = write!(
+                    message,
+                    " Destination lines {start}–{end}. Destination fingerprint {}. To complete a relocation, delete using the original source coordinates and fingerprint. Verify the destination first if it may have changed.",
+                    proof.fingerprint
+                );
+            } else {
+                let _ = write!(
+                    message,
+                    " Result lines {start}–{end}. Fingerprint {}.",
+                    proof.fingerprint
+                );
+            }
         }
 
-        let (path, before) = target.commit(
-            &after,
-            alias.as_deref(),
-            std::io::Write::write_all,
-            before_recheck,
-        )?;
-        details.role = Some("same_file");
+        let (target, guard, role) = match destination_snapshot {
+            Some(destination) => (
+                destination,
+                Some(CommitGuard::CopySource(&source)),
+                "destination",
+            ),
+            None => (
+                source,
+                alias.as_deref().map(CommitGuard::Alias),
+                "same_file",
+            ),
+        };
+        let (path, before) =
+            target.commit(&after, guard, std::io::Write::write_all, before_recheck)?;
+        details.role = Some(role);
         details.result = proof;
         Ok(RangeSuccess {
             message,
@@ -437,29 +483,6 @@ fn inspect(
     Ok((message, proof))
 }
 
-fn same_target(
-    target: &Snapshot,
-    destination: &Destination,
-    base: Option<&Path>,
-    moving: bool,
-) -> Result<PathBuf, RangeRefusal> {
-    match target.destination(&destination.path, base)? {
-        DestinationTarget::Same(path) => Ok(path),
-        DestinationTarget::Hardlink => Err(RangeRefusal::new(
-            "hardlink_alias",
-            "Source and destination are distinct hardlink entries for one file. Resolve the paths before retrying or using copy then delete.",
-        )),
-        DestinationTarget::Distinct if moving => Err(RangeRefusal::new(
-            "cross_file_move",
-            "Move works only within one file. For cross-file relocation, use copy when cross-file copy is available. After it succeeds, delete the original source range with its original fingerprint.",
-        )),
-        DestinationTarget::Distinct => Err(RangeRefusal::new(
-            "cross_file_copy",
-            "Copy currently works only within one file. Use the same file for source and destination.",
-        )),
-    }
-}
-
 fn check_move_slot(source: Coordinates, before: usize) -> Result<(), RangeRefusal> {
     if before == source.start || before == source.end + 1 {
         return Err(RangeRefusal::new(
@@ -479,7 +502,6 @@ fn check_move_slot(source: Coordinates, before: usize) -> Result<(), RangeRefusa
 struct Mutation<'a> {
     splicer: Splicer<'a>,
     surviving: Range<usize>,
-    alias: Option<PathBuf>,
 }
 
 impl<'a> Mutation<'a> {
@@ -487,19 +509,17 @@ impl<'a> Mutation<'a> {
         Self {
             splicer: Splicer::new(text, changes),
             surviving: 0..0,
-            alias: None,
         }
     }
 
     fn insert(
         &mut self,
         lines: &LineMap<'a>,
-        source: Range<usize>,
+        bytes: &[u8],
         offset: usize,
-        moving: bool,
+        cut: Option<Range<usize>>,
     ) -> &'static str {
         let original = lines.text;
-        let bytes = &original.as_bytes()[source.clone()];
         let append = offset == original.len();
         let leading = append && !lines.raw().is_empty() && !original.ends_with('\n');
         let trailing = !append && !bytes.ends_with(b"\n");
@@ -509,7 +529,7 @@ impl<'a> Mutation<'a> {
             b"\n"
         };
 
-        if moving && source.start < offset {
+        if let Some(source) = cut.as_ref().filter(|source| source.start < offset) {
             self.splicer.push(source.clone(), |_| {});
         }
         let inserted = self.splicer.push(offset..offset, |out| {
@@ -522,7 +542,7 @@ impl<'a> Mutation<'a> {
             }
         });
         self.surviving = inserted.start + if leading { ending.len() } else { 0 }..inserted.end;
-        if moving && source.start > offset {
+        if let Some(source) = cut.filter(|source| source.start > offset) {
             self.splicer.push(source, |_| {});
         }
 
