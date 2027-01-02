@@ -86,7 +86,9 @@ fn edit_tool_declaration() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": EDIT_TOOL_NAME,
-            "description": "Replace exact text in one existing file. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, if a closest block is shown, check that it is the code you meant before copying old from it; otherwise reread the relevant lines. Earlier shell calls and schedule submissions settle before an edit. Later shell calls see committed changes.",
+            "description": format!(
+                "Replace exact text in one existing file. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, if a closest block is shown, check that it is the code you meant before copying old from it; otherwise reread the relevant lines. Earlier shell calls and schedule submissions settle before an edit. Later shell calls see committed changes. Example: {EDIT_FORMAT_EXAMPLE}"
+            ),
             "parameters": {
                 "type": "object",
                 "required": ["path", "edits"],

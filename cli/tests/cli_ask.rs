@@ -347,6 +347,9 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
         assert!(edit["function"]["description"].as_str().unwrap().contains(
             "check that it is the code you meant before copying old from it",
         ));
+        assert!(edit["function"]["description"].as_str().unwrap().contains(
+            r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#,
+        ));
         let parameters = &edit["function"]["parameters"];
         assert_eq!(parameters["required"], serde_json::json!(["path", "edits"]));
         assert_eq!(parameters["additionalProperties"], false);
