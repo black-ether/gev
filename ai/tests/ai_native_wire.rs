@@ -925,6 +925,107 @@ fn native_edit_fragments_are_typed_and_malformed_slots_keep_their_ids_and_errors
 }
 
 #[test]
+fn native_edit_files_bounds_and_strict_nested_arguments() {
+    use gev_ai::client::EditArguments;
+
+    let entry = json!({"path":"file.txt","edits":[{"old":"one","new":"two"}]});
+    let valid = [
+        json!({"files":[entry.clone()]}),
+        json!({"files":[entry.clone()],"op":"replace"}),
+        json!({"files":vec![entry.clone();8]}),
+    ];
+    let invalid = [
+        (r#"{"files":[]}"#.into(), "Supply 1–8 entries"),
+        (
+            json!({"files":vec![entry.clone();9]}).to_string(),
+            "Supply 1–8 entries",
+        ),
+        (
+            json!({"files":[entry.clone()],"path":"file.txt"}).to_string(),
+            "Use either top-level path and edits",
+        ),
+        (
+            json!({"files":[entry.clone()],"edits":entry["edits"]}).to_string(),
+            "Use either top-level path and edits",
+        ),
+        (
+            json!({"files":[entry.clone()],"op":"inspect"}).to_string(),
+            "Field \x60files\x60 is not allowed",
+        ),
+        (r#"{"files":null}"#.into(), "files array"),
+        (r#"{"files":[null]}"#.into(), "files[1]"),
+        (r#"{"files":"DO-NOT-ECHO"}"#.into(), "files array"),
+        (r#"{"files":["DO-NOT-ECHO"]}"#.into(), "files[1]"),
+        (r#"{"files":[["a",[]]]}"#.into(), "files[1]"),
+        (r#"{"files":[{"path":null,"edits":[]}]}"#.into(), "files[1]"),
+        (
+            r#"{"files":[{"path":"a","edits":null}]}"#.into(),
+            "files[1]",
+        ),
+        (
+            r#"{"files":[{"path":"a","edits":[]}]}"#.into(),
+            "1–32 replacement pairs",
+        ),
+        (
+            json!({"files":[{"path":"file.txt","edits":vec![entry["edits"][0].clone();33]}]})
+                .to_string(),
+            "1–32 pairs",
+        ),
+        (
+            r#"{"files":[{"path":"a","path":"b","edits":[]}]}"#.into(),
+            "Keep exactly one value for path",
+        ),
+        (
+            r#"{"files":[{"path":"a","edits":[{"old":"a","old":"b","new":"c"}]}]}"#.into(),
+            "duplicate field \x60old\x60",
+        ),
+        (
+            r#"{"files":[{"path":"a","unknown":"DO-NOT-ECHO","edits":[]}]}"#.into(),
+            "Remove unexpected field",
+        ),
+        (
+            r#"{"files":[{"path":"a","edits":[{"old":"a","new":"b"}]}],"files":[]}"#.into(),
+            "duplicate field \x60files\x60",
+        ),
+    ];
+    let calls: Vec<_> = valid
+        .iter()
+        .map(Value::to_string)
+        .chain(invalid.iter().map(|(bad, _)| bad.clone()))
+        .enumerate()
+        .map(|(index, args)| {
+            choice_event(
+                call_delta(
+                    index as u64,
+                    Some(&format!("edit-{index}")),
+                    Some("function"),
+                    Some("edit"),
+                    Some(&args),
+                ),
+                None,
+            )
+        })
+        .chain([choice_event(json!({}), Some("tool_calls"))])
+        .collect();
+    let (events, stub) = run_response(sse_response(&calls, true));
+    let calls = &completed(&events).calls;
+    assert_eq!(calls.len(), valid.len() + invalid.len());
+    for (call, count) in calls.iter().zip([1, 1, 8]) {
+        assert!(
+            matches!(&call.decoded_arguments, Ok(NativeArguments::Edit(EditArguments::Files(files))) if files.len() == count)
+        );
+    }
+    for (call, (_, expected)) in calls[valid.len()..].iter().zip(&invalid) {
+        assert!(
+            matches!(&call.decoded_arguments, Err(CallArgumentError::InvalidArguments(reason)) if reason.contains(expected) && !reason.contains("DO-NOT-ECHO")),
+            "{:?}",
+            call.decoded_arguments
+        );
+    }
+    stub.finish();
+}
+
+#[test]
 fn interleaved_multi_call_response_orders_by_index_and_repeats_identity_aliases() {
     let payloads = [
         choice_event(json!({"content": "Working."}), None),

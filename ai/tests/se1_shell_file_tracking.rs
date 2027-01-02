@@ -128,7 +128,9 @@ fn file_tracking_closes_and_reopens_at_edit_barriers() {
         tool_reply(
             &[
                 native_call(0, "before", r#"{"command":"before"}"#),
-                edit_call(1, "edit", "edit.txt", "original", "changed\nextra"),
+                edit_call_with(1, "edit", &serde_json::json!({"files": [
+                    {"path": "edit.txt", "edits": [{"old": "original", "new": "changed\nextra"}]}
+                ]})),
                 native_call(2, "after", r#"{"command":"after"}"#),
             ],
             "",
@@ -174,6 +176,7 @@ fn file_tracking_closes_and_reopens_at_edit_barriers() {
         assert!(row["files"][0].get("source").is_none());
     }
     assert_eq!(ledger[1]["source"], "direct_edit");
+    assert_eq!(ledger[1]["file_index"], 1);
     assert_eq!(ledger[1]["added_lines"], 2);
     assert_eq!(ledger[1]["removed_lines"], 1);
 }

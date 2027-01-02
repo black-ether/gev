@@ -1047,22 +1047,64 @@ fn edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
 
     for (case, expected, secret, context, status) in [
-        ("stored", "stored", "credential-canary", "credential-canary".to_owned(), RecordingStatus::Complete),
-        ("blocked", "write_failure", "credential-canary", "credential-canary".to_owned(), RecordingStatus::Degraded),
-        ("cap", "omitted_size", "qq", "qq".repeat(128 * 1024), RecordingStatus::Degraded),
-        ("multiline", "unsafe_to_scrub", "multi\nline", "multi\nline".to_owned(), RecordingStatus::Degraded),
+        (
+            "stored",
+            "stored",
+            "credential-canary",
+            "credential-canary".to_owned(),
+            RecordingStatus::Complete,
+        ),
+        (
+            "list-stored",
+            "stored",
+            "credential-canary",
+            "credential-canary".to_owned(),
+            RecordingStatus::Complete,
+        ),
+        (
+            "list-blocked",
+            "write_failure",
+            "credential-canary",
+            "credential-canary".to_owned(),
+            RecordingStatus::Degraded,
+        ),
+        (
+            "cap",
+            "omitted_size",
+            "qq",
+            "qq".repeat(128 * 1024),
+            RecordingStatus::Degraded,
+        ),
+        (
+            "multiline",
+            "unsafe_to_scrub",
+            "multi\nline",
+            "multi\nline".to_owned(),
+            RecordingStatus::Degraded,
+        ),
     ] {
         let tmp = TempDir::new(case);
         #[cfg(windows)]
         let base = tmp.0.join("logs");
         #[cfg(unix)]
         let base = tmp.0.canonicalize().unwrap().join("logs");
+        let list = case.starts_with("list-");
         let path = tmp.0.join("edit.txt");
         let before = format!("old\n{context}");
         let after = format!("new\n{context}");
         std::fs::write(&path, &before).unwrap();
+        if list {
+            std::fs::write(tmp.0.join("second.txt"), &before).unwrap();
+        }
         let make_call = |index, id, old| {
-            let args = serde_json::json!({"path":"edit.txt","edits":[{"old":old,"new":"new"}]});
+            let entry = serde_json::json!({"path":"edit.txt","edits":[{"old":old,"new":"new"}]});
+            let args = if list && index == 0 {
+                serde_json::json!({"files":[entry, {"path":"second.txt","edits":[{"old":old,"new":"new"}]}]})
+            } else if list {
+                serde_json::json!({"files":[entry]})
+            } else {
+                entry
+            };
             let mut call = native_call(index, id, &args.to_string());
             call["function"]["name"] = "edit".into();
             call
@@ -1075,7 +1117,7 @@ fn edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome() {
         let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
         session.enable_embedded_cli_edits();
         let init = || Some((vec![Some(secret.into())], serde_json::json!({})));
-        let (logger, close) = if case == "blocked" {
+        let (logger, close) = if case == "list-blocked" {
             bootstrap_recording_fixture(&base, session.id(), RecordingFault::failed("sidecar:.diff"), init)
         } else {
             gev_ai::ailog::bootstrap_embedded_logger(&base, session.id(), init)
@@ -1090,7 +1132,29 @@ fn edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome() {
         let rows = events(&logger);
         assert!(events_of(&rows, "file_changes").is_empty(), "{case}");
         let direct = events_of(&rows, "edit_applied");
-        assert_eq!(direct.len(), 1, "{case}");
+        assert_eq!(direct.len(), if list { 2 } else { 1 }, "{case}");
+        if list {
+            assert_eq!(
+                std::fs::read_to_string(tmp.0.join("second.txt")).unwrap(),
+                after
+            );
+            for (index, row) in direct.iter().enumerate() {
+                assert_eq!(row["file_index"], index + 1);
+                assert_eq!(row["role"], "replace");
+                let file_diff_status = if index == 0 { expected } else { "stored" };
+                assert_eq!(row["diff_status"], file_diff_status);
+                assert_eq!(row["write_ordinal"], index + 1);
+                assert_eq!(row["invocation_id"], direct[0]["invocation_id"]);
+            }
+            if expected == "stored" {
+                assert_ne!(direct[0]["payload"], direct[1]["payload"]);
+                assert!(logger
+                    .session_dir()
+                    .join(direct[1]["payload"].as_str().unwrap())
+                    .is_file());
+            }
+        }
+        let last_direct = direct.last().unwrap();
         let direct = direct[0];
         assert_eq!(direct["diff_status"], expected, "{case}: {direct}");
         assert_eq!(direct["before_sha256"], gev_ai::ailog::sha256_hex(before.as_bytes()));
@@ -1106,8 +1170,15 @@ fn edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome() {
         let position = |event: &serde_json::Value| {
             rows.iter().position(|row| std::ptr::eq(row, event)).unwrap()
         };
-        assert!(position(direct) < position(results[0]));
-        if case == "stored" {
+        assert!(position(last_direct) < position(results[0]));
+        if list {
+            assert_eq!(results[0]["batch_edit"]["files"][1]["status"], "committed");
+            assert_eq!(
+                results[1]["batch_edit"]["files"][0]["reason"],
+                "exact_match_failed"
+            );
+        }
+        if expected == "stored" {
             let diff = std::fs::read_to_string(
                 logger.session_dir().join(direct["payload"].as_str().unwrap()),
             ).unwrap();

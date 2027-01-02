@@ -1,8 +1,11 @@
-//! Exact and guarded range edits in one existing file.
+//! Exact and guarded range edits to existing files.
+
+mod batch;
+pub(crate) use batch::{apply as apply_batch, BatchReport};
 
 mod diagnostic;
 mod evidence;
-pub(crate) use evidence::DIFF_LIMIT;
+pub(crate) use evidence::{count_lines, DIFF_LIMIT};
 mod range;
 pub(crate) use range::{RangeDetails, RangeOutcome};
 mod target;
@@ -23,6 +26,51 @@ pub(crate) fn summary_path(path: &str) -> String {
         diagnostic::display_path(Path::new(path))
     } else {
         path.to_owned()
+    }
+}
+
+const BUDGET_MESSAGE: &str =
+    "This list exceeds the 64 MiB combined input and output limit. Split it into smaller edit calls.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Validate,
+    Stage,
+    Recheck,
+    Publish,
+}
+
+#[derive(Debug)]
+struct WriteFailure {
+    phase: Phase,
+    reason: &'static str,
+    message: String,
+    cleanup_failed: bool,
+}
+
+impl WriteFailure {
+    fn new(phase: Phase, reason: &'static str, message: String) -> Self {
+        Self {
+            phase,
+            reason,
+            message,
+            cleanup_failed: false,
+        }
+    }
+
+    fn exact(message: String) -> Self {
+        Self::new(Phase::Validate, "exact_match_failed", message)
+    }
+
+    fn target(phase: Phase, error: target::CommitError) -> Self {
+        let reason = match error {
+            target::CommitError::Changed(_) => "snapshot_changed",
+            target::CommitError::Permission(_) => "permission_denied",
+            target::CommitError::Budget(_) => "batch_size_limit",
+            target::CommitError::Io(_) => "io",
+        };
+        Self::new(phase, reason, error.into())
     }
 }
 
@@ -105,10 +153,26 @@ impl ExactEdit {
         write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
         before_recheck: impl FnOnce(),
     ) -> Result<AppliedEdit, String> {
-        self.validate_pair_count()?;
-        let target = target::Snapshot::read(&self.path, base)?;
-        let (after, spans) = self.replacement_bytes(&target.path, &target.bytes)?;
-        let (path, before) = target.commit(&after, None, write, before_recheck)?;
+        self.apply_detailed(base, write, before_recheck)
+            .map_err(|error| error.message)
+    }
+
+    fn apply_detailed(
+        &self,
+        base: Option<&Path>,
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+        before_recheck: impl FnOnce(),
+    ) -> Result<AppliedEdit, WriteFailure> {
+        self.validate_pair_count().map_err(WriteFailure::exact)?;
+        let target = target::Snapshot::read_checked(&self.path, base)
+            .map_err(|error| WriteFailure::target(Phase::Validate, error))?;
+        let (after, spans) = self.bounded_replacement_bytes(&target.path, &target.bytes, None)?;
+        let (path, before) = target
+            .commit_phased(&after, None, write, before_recheck)
+            .map_err(|failure| WriteFailure {
+                cleanup_failed: failure.cleanup_failed,
+                ..WriteFailure::target(failure.phase, failure.error)
+            })?;
         Ok(AppliedEdit {
             path,
             before,
@@ -117,8 +181,19 @@ impl ExactEdit {
         })
     }
 
+    #[cfg(test)]
     fn replacement_bytes(&self, path: &Path, bytes: &[u8]) -> Result<Splice, String> {
-        let text = utf8(path, bytes)?;
+        self.bounded_replacement_bytes(path, bytes, None)
+            .map_err(|error| error.message)
+    }
+
+    fn bounded_replacement_bytes(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Splice, WriteFailure> {
+        let text = utf8(path, bytes).map_err(WriteFailure::exact)?;
         let raw = text.strip_prefix('\u{feff}').unwrap_or(text);
         let normalized = normalize(raw);
         let olds: Vec<_> = self.edits.iter().map(|edit| normalize(&edit.old)).collect();
@@ -159,9 +234,14 @@ impl ExactEdit {
             }
         }
         if failures.iter().any(Option::is_some) {
-            return Err(diagnostic::validation(path, &normalized, &olds, &failures));
+            return Err(WriteFailure::exact(diagnostic::validation(
+                path,
+                &normalized,
+                &olds,
+                &failures,
+            )));
         }
-        Ok(splice(text, raw, &spans, &news))
+        splice(text, raw, &spans, &news, limit)
     }
 }
 
@@ -221,9 +301,13 @@ struct Splicer<'a> {
 
 impl<'a> Splicer<'a> {
     fn new(original: &'a str, changes: usize) -> Self {
+        Self::with_capacity(original, changes, original.len())
+    }
+
+    fn with_capacity(original: &'a str, changes: usize, size: usize) -> Self {
         Self {
             original: original.as_bytes(),
-            out: Vec::with_capacity(original.len()),
+            out: Vec::with_capacity(size),
             spans: Vec::with_capacity(changes),
             last: 0,
         }
@@ -253,8 +337,8 @@ fn splice(
     raw: &str,
     spans: &[(Range<usize>, usize)],
     news: &[Cow<'_, str>],
-) -> Splice {
-    let mut splicer = Splicer::new(text, spans.len());
+    limit: Option<usize>,
+) -> Result<Splice, WriteFailure> {
     let bom = text.len() - raw.len();
     let mut crlf = raw
         .match_indices("\r\n")
@@ -268,17 +352,47 @@ fn splice(
         offset + removed
     };
     let dominant = dominant_ending(raw);
-    for (span, index) in spans {
-        let start = raw_offset(span.start);
-        let end = raw_offset(span.end);
-        splicer.push(start + bom..end + bom, |out| {
-            write_replacement(out, &news[*index], &raw[start..end], dominant);
+    let raw_spans: Vec<_> = spans
+        .iter()
+        .map(|(span, index)| {
+            let start = raw_offset(span.start) + bom;
+            let end = raw_offset(span.end) + bom;
+            (start..end, *index)
+        })
+        .collect();
+    let size = if let Some(limit) = limit {
+        let mut size = text.len();
+        for (span, index) in &raw_spans {
+            size -= span.len();
+            replacement_chunks(&news[*index], &text[span.clone()], dominant, |chunk| {
+                size += chunk.len();
+            });
+        }
+        if size > limit {
+            return Err(WriteFailure::new(
+                Phase::Validate,
+                "batch_size_limit",
+                BUDGET_MESSAGE.into(),
+            ));
+        }
+        size
+    } else {
+        text.len()
+    };
+    let mut splicer = Splicer::with_capacity(text, spans.len(), size);
+    for (span, index) in raw_spans {
+        splicer.push(span.clone(), |out| {
+            write_replacement(out, &news[index], &text[span], dominant);
         });
     }
-    splicer.finish()
+    Ok(splicer.finish())
 }
 
 fn write_replacement(out: &mut Vec<u8>, new: &str, matched: &str, dominant: &[u8]) {
+    replacement_chunks(new, matched, dominant, |chunk| out.extend_from_slice(chunk));
+}
+
+fn replacement_chunks(new: &str, matched: &str, dominant: &[u8], mut visit: impl FnMut(&[u8])) {
     let mut endings = matched
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
@@ -286,17 +400,17 @@ fn write_replacement(out: &mut Vec<u8>, new: &str, matched: &str, dominant: &[u8
             if line.ends_with("\r\n") {
                 b"\r\n".as_slice()
             } else {
-                b"\n"
+                b"\n".as_slice()
             }
         });
     let mut ending = dominant;
     for line in new.split_inclusive('\n') {
         if let Some(content) = line.strip_suffix('\n') {
             ending = endings.next().unwrap_or(ending);
-            out.extend_from_slice(content.as_bytes());
-            out.extend_from_slice(ending);
+            visit(content.as_bytes());
+            visit(ending);
         } else {
-            out.extend_from_slice(line.as_bytes());
+            visit(line.as_bytes());
         }
     }
 }

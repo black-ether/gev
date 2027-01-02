@@ -306,6 +306,8 @@ fn schema_key(s: &str) -> bool {
             | "removed_lines" | "binary" | "source" | "shell_segment_ordinal"
             | "write_ordinal" | "supplied_path" | "resolved_path" | "replacement_count"
             | "before_bytes" | "after_bytes" | "before_sha256" | "after_sha256"
+            | "before_lines" | "after_lines" | "file_index"
+            | "batch_edit" | "index" | "replacements" | "phase" | "cleanup_failed"
             | "range_edit" | "op" | "source_path" | "source_start" | "source_end"
             | "destination_path" | "destination_before" | "result" | "start" | "end" | "fingerprint"
             | "line_count" | "byte_count" | "failure" | "source_search" | "correction_offered"

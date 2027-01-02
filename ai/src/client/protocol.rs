@@ -47,6 +47,7 @@ pub const SHELL_TOOL_NAME: &str = "shell";
 pub const SCHEDULE_TOOL_NAME: &str = "schedule";
 pub const EDIT_TOOL_NAME: &str = "edit";
 pub(crate) const MAX_EDIT_PAIRS: usize = 32;
+pub(crate) const MAX_EDIT_FILES: usize = 8;
 
 /// Native response allocation bounds. They are checked before a
 /// partial assembly can be admitted or turned into a completed
@@ -91,12 +92,32 @@ pub(crate) const RELOCATION_GUIDANCE: &str =
 
 /// The native edit tool on an opted-in embedded CLI turn.
 fn edit_tool_declaration() -> serde_json::Value {
+    let path = serde_json::json!({
+        "type": "string",
+        "description": "One existing file. Use an absolute path or a path relative to the pinned invocation directory."
+    });
+    let edits = serde_json::json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_EDIT_PAIRS,
+        "description": "Exact replacements against the same original file. Replacements must not overlap.",
+        "items": {
+            "type": "object",
+            "required": ["old", "new"],
+            "additionalProperties": false,
+            "properties": {
+                "old": {"type": "string", "description": "The exact nonempty text to replace."},
+                "new": {"type": "string", "description": "Replacement text. Use an empty string to delete old."}
+            }
+        }
+    });
     serde_json::json!({
         "type": "function",
         "function": {
             "name": EDIT_TOOL_NAME,
             "description": format!(
-                "Apply a guarded edit that writes at most one existing file. Omit op or use replace for exact replacements. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, check any closest block before copying old from it, or reread the relevant lines. Example: {EDIT_FORMAT_EXAMPLE}\n\
+                "Prefer native edit for supported file modifications. Use shell when edit is unsuitable. Omit op or use replace. Supply either path and edits, or files with 1–{MAX_EDIT_FILES} entries. A one-entry list behaves like the single-file form and returns a per-file result. Examples: {EDIT_FORMAT_EXAMPLE} or {EDIT_FILES_EXAMPLE}\n\
+                 Each old must occur exactly once in its original file; include surrounding lines to make it unique. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, if a closest block is shown, check that it is the code you meant before copying old from it; otherwise reread the relevant lines. Lists validate and stage all files before publishing in order. If a later file fails, earlier writes remain. Reread and retry only the unfinished files named in the result.\n\
                  For a guarded line range, use inspect with source.path, start, end, and the exact first and last lines, excluding their endings and the file BOM. Check the preview before mutating. Read more source context if the preview is insufficient. Supply source.path, start, end and the returned fingerprint for move, copy, delete and replace_range. Supply new for replace_range. Range calls handle one operation at a time.\n\
                  For move and copy, supply destination with the exact anchor and the before line in the original destination file. Use move only within one file. Copy can use the same file or a different existing file. {RELOCATION_GUIDANCE} The fingerprint returned by copy describes the destination. Earlier shell calls and schedule submissions settle before any edit call. Later shell calls see committed changes."
             ),
@@ -107,25 +128,19 @@ fn edit_tool_declaration() -> serde_json::Value {
                     "op": {
                         "type": "string",
                         "enum": ["replace", "inspect", "move", "copy", "delete", "replace_range"],
-                        "description": "Defaults to replace, which requires path and edits."
+                        "description": "Defaults to replace. Use either path and edits or files for replace."
                     },
-                    "path": {
-                        "type": "string",
-                        "description": "One existing file. Use an absolute path or a path relative to the pinned invocation directory."
-                    },
-                    "edits": {
+                    "path": path,
+                    "edits": edits,
+                    "files": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": MAX_EDIT_PAIRS,
-                        "description": "Exact replacements to apply together against the same original file. Replacements must not overlap.",
+                        "maxItems": MAX_EDIT_FILES,
                         "items": {
                             "type": "object",
-                            "required": ["old", "new"],
+                            "required": ["path", "edits"],
                             "additionalProperties": false,
-                            "properties": {
-                                "old": {"type": "string", "description": "The exact nonempty text to replace."},
-                                "new": {"type": "string", "description": "Replacement text. Use an empty string to delete old."}
-                            }
+                            "properties": {"path": path, "edits": edits}
                         }
                     },
                     "source": {
@@ -322,6 +337,10 @@ pub struct NativeCall {
 pub(crate) const EDIT_FORMAT_EXAMPLE: &str =
     r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#;
 
+const EDIT_FILES_EXAMPLE: &str = r#"{"files":[{"path":"a.txt","edits":[{"old":"A","new":"B"}]},{"path":"b.txt","edits":[{"old":"X","new":"Y"}]}]}"#;
+const EDIT_FILES_COUNT: &str =
+    "Supply 1–8 entries in files. Add an entry or split the list into smaller requests.";
+
 /// Exact replacements against a single existing file snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactEdit {
@@ -337,7 +356,7 @@ pub(crate) struct Replacement {
 
 fn edit_schema_error(detail: &str) -> String {
     crate::edit::bounded_refusal(&format!(
-        "Invalid edit arguments.\n{detail}\nCorrect format:\n{EDIT_FORMAT_EXAMPLE}"
+        "Invalid edit arguments.\n{detail}\nCorrect format:\n{EDIT_FORMAT_EXAMPLE}\nList form:\n{EDIT_FILES_EXAMPLE}"
     ))
 }
 
@@ -509,7 +528,10 @@ impl<'de> Deserialize<'de> for EditList {
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EditList, A::Error> {
                 let mut pairs = Vec::new();
                 let mut index = 0;
-                while let Some(item) = seq.next_element::<ItemFields>()? {
+                while index < MAX_EDIT_PAIRS {
+                    let Some(item) = seq.next_element::<ItemFields>()? else {
+                        break;
+                    };
                     let old = item.old.ok_or_else(|| {
                         A::Error::custom(format!(
                             "edits[{index}] is missing \"old\". Each array item must contain both \"old\" and \"new\"; separate {{\"old\": ...}} and {{\"new\": ...}} objects are not one replacement pair."
@@ -522,6 +544,12 @@ impl<'de> Deserialize<'de> for EditList {
                     })?;
                     pairs.push(Replacement { old, new });
                     index += 1;
+                }
+                if index == MAX_EDIT_PAIRS && seq.next_element::<serde::de::IgnoredAny>()?.is_some()
+                {
+                    return Err(A::Error::custom(
+                        "\"edits\" must contain 1–32 pairs. Split larger edits into separate calls.",
+                    ));
                 }
                 Ok(EditList(pairs))
             }
@@ -557,9 +585,113 @@ impl<'de> Deserialize<'de> for EditList {
     }
 }
 
+// serde's default scalar errors can quote the supplied argument. Report
+// only the shape expected at this field.
+macro_rules! reject_scalar {
+    ($message:literal; $($method:ident : $ty:ty),+ $(,)?) => {
+        $(
+            fn $method<E: DeError>(self, _: $ty) -> Result<Self::Value, E> {
+                Err(E::custom($message))
+            }
+        )+
+    };
+}
+
+struct FileEntry(ExactEdit);
+
+impl<'de> Deserialize<'de> for FileEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = FileEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object with path and edits")
+            }
+
+            reject_scalar!("Each files entry must be an object with path and edits.";
+                visit_str: &str, visit_bool: bool, visit_i64: i64, visit_u64: u64, visit_f64: f64,
+            );
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FileEntry, A::Error> {
+                let mut path = None;
+                let mut edits = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "path" if path.is_none() => {
+                            path = Some(map.next_value_seed(FieldString("path"))?)
+                        }
+                        "edits" if edits.is_none() => edits = Some(map.next_value::<EditList>()?.0),
+                        "path" | "edits" => {
+                            return Err(A::Error::custom(format!(
+                                "Keep exactly one value for {key}."
+                            )));
+                        }
+                        _ => {
+                            return Err(A::Error::custom(format!(
+                            "Remove unexpected field `{}`. Each entry takes only path and edits.",
+                            display_key(&key)
+                        )))
+                        }
+                    }
+                }
+                let path = path.ok_or_else(|| A::Error::custom("Add the missing path."))?;
+                let edits =
+                    edits.ok_or_else(|| A::Error::custom("Add the missing edits array."))?;
+                if edits.is_empty() {
+                    return Err(A::Error::custom("Supply 1–32 replacement pairs in edits."));
+                }
+                Ok(FileEntry(ExactEdit { path, edits }))
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+struct FileList(Vec<ExactEdit>);
+
+impl<'de> Deserialize<'de> for FileList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FilesVisitor;
+        impl<'de> Visitor<'de> for FilesVisitor {
+            type Value = FileList;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a files array of 1–8 objects with path and edits")
+            }
+
+            reject_scalar!("Use a files array of 1–8 objects with path and edits.";
+                visit_str: &str, visit_bool: bool, visit_i64: i64, visit_u64: u64, visit_f64: f64,
+            );
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FileList, A::Error> {
+                let mut files = Vec::new();
+                for index in 1..=MAX_EDIT_FILES {
+                    let entry = seq.next_element::<FileEntry>().map_err(|error| {
+                        A::Error::custom(format!(
+                            "files[{index}]: {error} Fix that entry and resend."
+                        ))
+                    })?;
+                    let Some(FileEntry(edit)) = entry else { break };
+                    files.push(edit);
+                }
+                if files.is_empty()
+                    || (files.len() == MAX_EDIT_FILES
+                        && seq.next_element::<serde::de::IgnoredAny>()?.is_some())
+                {
+                    return Err(A::Error::custom(EDIT_FILES_COUNT));
+                }
+                Ok(FileList(files))
+            }
+        }
+        deserializer.deserialize_any(FilesVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditArguments {
     Exact(ExactEdit),
+    Files(Vec<ExactEdit>),
     Range(RangeEdit),
 }
 
@@ -588,6 +720,7 @@ impl<'de> Deserialize<'de> for EditArguments {
                         "op" => read_field!(op, map.next_value_seed(FieldString("op"))?),
                         "path" => read_field!(path, map.next_value_seed(FieldString("path"))?),
                         "edits" => read_field!(edits, map.next_value::<EditList>()?.0),
+                        "files" => read_field!(files, map.next_value::<FileList>()?.0),
                         "source" => read_field!(source, map.next_value::<Object<_>>()?.0),
                         "destination" => read_field!(destination, map.next_value::<Object<_>>()?.0),
                         "new" => read_field!(new, map.next_value_seed(FieldString("new"))?),
@@ -671,10 +804,11 @@ impl EditArguments {
         Ok(edit)
     }
 
-    pub(crate) fn path(&self) -> &str {
+    pub(crate) fn execution_label(&self) -> String {
         match self {
-            Self::Exact(exact) => &exact.path,
-            Self::Range(range) => &range.source.path,
+            Self::Exact(exact) => format!("edit {}", exact.path),
+            Self::Files(files) => format!("edit ({} files)", files.len()),
+            Self::Range(range) => format!("edit {}", range.source.path),
         }
     }
 }
@@ -695,7 +829,7 @@ impl<'de> Deserialize<'de> for ExactEdit {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match EditArguments::deserialize(deserializer)? {
             EditArguments::Exact(exact) => Ok(exact),
-            EditArguments::Range(_) => Err(D::Error::custom("expected an exact replacement")),
+            _ => Err(D::Error::custom("expected a single-file exact replacement")),
         }
     }
 }

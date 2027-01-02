@@ -985,9 +985,7 @@ fn render_executions(history: &[Message]) -> String {
                         Ok(crate::client::NativeArguments::Schedule(_)) => {
                             format!("schedule {}", call.arguments_json)
                         }
-                        Ok(crate::client::NativeArguments::Edit(args)) => {
-                            format!("edit {}", args.path())
-                        }
+                        Ok(crate::client::NativeArguments::Edit(args)) => args.execution_label(),
                         Err(_) => call.arguments_json.clone(),
                     };
                     pending.push((call.provider_call_id.clone(), command));

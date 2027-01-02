@@ -8,7 +8,7 @@ use crate::client::{
     NativeTools, ShellToolArguments, ToolResult, ToolResultError, EDIT_TOOL_NAME,
     SCHEDULE_TOOL_NAME, SHELL_TOOL_NAME,
 };
-use crate::edit::{RangeDetails, RangeOutcome};
+use crate::edit::{AppliedEdit, BatchReport, RangeDetails, RangeOutcome};
 use crate::schedule::{ScheduleError, ScheduleRequest, ScheduleResult};
 
 #[derive(Clone, Copy, Default)]
@@ -22,6 +22,18 @@ impl AdvertisedTools {
     pub(super) fn any(self) -> bool {
         self.shell || self.schedule || self.edit
     }
+}
+
+enum EditResultDetails<'a> {
+    Range(&'a RangeDetails),
+    Batch(&'a BatchReport),
+}
+
+struct EditWrite<'a> {
+    supplied_path: &'a str,
+    replacement_count: Option<usize>,
+    range_details: Option<&'a RangeDetails>,
+    file_index: Option<usize>,
 }
 
 pub(super) struct ScheduleInFlight {
@@ -1570,36 +1582,104 @@ impl Session {
         // the fence, then refuse any write while custody remains unresolved.
         self.refresh_custody_hold();
         let mut range_details = None;
+        let mut batch_report = None;
+        let call = &self.pending_batch.as_ref().unwrap().calls()[index];
         let (status, error, text) = if self.execution_active() {
-            (
-                ToolStatus::Refused,
-                Some(ToolResultError::Custody),
+            let text = if let Ok(NativeArguments::Edit(EditArguments::Files(files))) =
+                &call.decoded_arguments
+            {
+                let report = BatchReport::custody_refusal(files);
+                let text = report.text();
+                batch_report = Some(report);
+                text
+            } else {
                 crate::edit::bounded_refusal(
                     "Edit refused because earlier shell custody or cleanup is unresolved.",
-                ),
-            )
+                )
+            };
+            (ToolStatus::Refused, Some(ToolResultError::Custody), text)
         } else {
-            let call = &self.pending_batch.as_ref().unwrap().calls()[index];
             match &call.decoded_arguments {
-                Ok(NativeArguments::Edit(EditArguments::Exact(args))) => match args.apply(Some(&self.worktree_dir())) {
-                    Ok(applied) => {
-                        let message = applied.message(&args.path, args.edits.len());
-                        self.record_applied_edit(index, &applied, None, outcomes);
-                        (ToolStatus::Succeeded, None, message)
+                Ok(NativeArguments::Edit(EditArguments::Exact(args))) => {
+                    match args.apply(Some(&self.worktree_dir())) {
+                        Ok(applied) => {
+                            let message = applied.message(&args.path, args.edits.len());
+                            let path = args.path.clone();
+                            let replacement_count = Some(args.edits.len());
+                            self.record_applied_edit(
+                                index,
+                                &applied,
+                                EditWrite {
+                                    supplied_path: &path,
+                                    replacement_count,
+                                    range_details: None,
+                                    file_index: None,
+                                },
+                                outcomes,
+                            );
+                            (ToolStatus::Succeeded, None, message)
+                        }
+                        Err(reason) => (
+                            ToolStatus::Refused,
+                            Some(ToolResultError::Execution),
+                            reason,
+                        ),
                     }
-                    Err(reason) => (
-                        ToolStatus::Refused,
-                        Some(ToolResultError::Execution),
-                        reason,
-                    ),
-                },
+                }
+                Ok(NativeArguments::Edit(EditArguments::Files(files))) => {
+                    // Recording a commit mutably borrows the session that
+                    // owns the decoded provider call.
+                    let files = files.clone();
+                    let report = crate::edit::apply_batch(
+                        &files,
+                        Some(&self.worktree_dir()),
+                        |file_index, edit, applied| {
+                            self.record_applied_edit(
+                                index,
+                                applied,
+                                EditWrite {
+                                    supplied_path: &edit.path,
+                                    replacement_count: Some(edit.edits.len()),
+                                    range_details: None,
+                                    file_index: Some(file_index),
+                                },
+                                outcomes,
+                            );
+                        },
+                    );
+                    let status = report.status();
+                    let text = report.text();
+                    batch_report = Some(report);
+                    (
+                        status,
+                        (status != ToolStatus::Succeeded).then_some(ToolResultError::Execution),
+                        text,
+                    )
+                }
                 Ok(NativeArguments::Edit(EditArguments::Range(args))) => {
+                    use crate::client::RangeOperation;
+                    let path = match &args.operation {
+                        RangeOperation::Move { destination, .. }
+                        | RangeOperation::Copy { destination, .. } => &destination.path,
+                        _ => &args.source.path,
+                    }
+                    .clone();
                     let RangeOutcome { result, details } = args.apply(Some(&self.worktree_dir()));
                     range_details = Some(details);
                     match result {
                         Ok(success) => {
                             if let Some(applied) = &success.applied {
-                                self.record_applied_edit(index, applied, range_details.as_ref(), outcomes);
+                                self.record_applied_edit(
+                                    index,
+                                    applied,
+                                    EditWrite {
+                                        supplied_path: &path,
+                                        replacement_count: None,
+                                        range_details: range_details.as_ref(),
+                                        file_index: None,
+                                    },
+                                    outcomes,
+                                );
                             }
                             (ToolStatus::Succeeded, None, success.message)
                         }
@@ -1625,7 +1705,10 @@ impl Session {
             text,
             None,
             ArtifactStatus::None,
-            range_details.as_ref(),
+            batch_report
+                .as_ref()
+                .map(EditResultDetails::Batch)
+                .or_else(|| range_details.as_ref().map(EditResultDetails::Range)),
             Some(outcomes),
         );
     }
@@ -1633,26 +1716,19 @@ impl Session {
     fn record_applied_edit(
         &mut self,
         index: usize,
-        applied: &crate::edit::AppliedEdit,
-        range_details: Option<&RangeDetails>,
+        applied: &AppliedEdit,
+        write: EditWrite<'_>,
         outcomes: &mut Vec<Outcome>,
     ) {
-        let batch = self.pending_batch.as_ref().unwrap();
+        let batch = self.pending_batch.as_mut().unwrap();
+        batch.edit_committed = true;
         let call = &batch.calls()[index];
-        let Ok(NativeArguments::Edit(args)) = &call.decoded_arguments else {
-            unreachable!("only a validated edit can commit");
-        };
-        let (supplied_path, replacement_count) = match args {
-            EditArguments::Exact(exact) => (exact.path.as_str(), Some(exact.edits.len())),
-            EditArguments::Range(range) => {
-                use crate::client::RangeOperation;
-                let path = match &range.operation {
-                    RangeOperation::Move { destination, .. } | RangeOperation::Copy { destination, .. } => &destination.path,
-                    _ => &range.source.path,
-                };
-                (path.as_str(), None)
-            }
-        };
+        let EditWrite {
+            supplied_path,
+            replacement_count,
+            range_details,
+            file_index,
+        } = write;
         // Always build the A3 unified-hunk evidence so the live display can
         // use it even when recording is off; never re-read the file here.
         let evidence = applied.evidence(Path::new(supplied_path), true);
@@ -1661,7 +1737,7 @@ impl Session {
             let invocation = batch.slots[index].invocation;
             let turn = batch.origin.turn;
             let request = batch.origin.request;
-            let write_ordinal = 1;
+            let write_ordinal = file_index.unwrap_or(1);
             let name = format!("t{turn}-r{request}-i{}-w{write_ordinal}.diff", invocation.0);
             let mut fields = serde_json::json!({
                 "source": source,
@@ -1688,6 +1764,12 @@ impl Session {
             if let Some(details) = range_details {
                 fields["range_edit"] = serde_json::json!(details);
             }
+            if let Some(file_index) = file_index {
+                fields["role"] = "replace".into();
+                fields["file_index"] = file_index.into();
+                fields["before_lines"] = crate::edit::count_lines(&applied.before).into();
+                fields["after_lines"] = crate::edit::count_lines(&applied.after).into();
+            }
             log.edit_applied(turn, &name, fields, evidence.diff.as_deref());
         }
         let files = vec![FileChange {
@@ -1713,7 +1795,6 @@ impl Session {
             files,
             direct_diff,
         });
-        self.pending_batch.as_mut().unwrap().edit_committed = true;
     }
 
     pub(super) fn poll_schedule_result(&mut self, outcomes: &mut Vec<Outcome>) {
@@ -2053,7 +2134,7 @@ impl Session {
         text: String,
         artifact: Option<ArtifactReference>,
         artifact_status: ArtifactStatus,
-        range_details: Option<&RangeDetails>,
+        edit_details: Option<EditResultDetails<'_>>,
         outcomes: Option<&mut Vec<Outcome>>,
     ) -> bool {
         let limits = self
@@ -2121,8 +2202,18 @@ impl Session {
                     Some(ToolResultError::Custody) => RangeDetails::refused_call(call, "custody"),
                     _ => None,
                 };
-                if let Some(details) = range_details.or(refusal.as_ref()) {
-                    payload["range_edit"] = serde_json::json!(details);
+                match edit_details {
+                    Some(EditResultDetails::Batch(report)) => {
+                        payload["batch_edit"] = serde_json::json!(report);
+                    }
+                    Some(EditResultDetails::Range(details)) => {
+                        payload["range_edit"] = serde_json::json!(details);
+                    }
+                    None => {
+                        if let Some(details) = refusal {
+                            payload["range_edit"] = serde_json::json!(details);
+                        }
+                    }
                 }
             }
             if let Some(artifact) = &result.artifact {

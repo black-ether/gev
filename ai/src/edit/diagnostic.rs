@@ -7,7 +7,7 @@ use std::{borrow::Cow, ops::Range};
 
 use super::{Failure, MATCH_LIMIT};
 
-const LIMIT: usize = 4096;
+pub(super) const LIMIT: usize = 4096;
 const NO_WRITE: &str = " Nothing written to the target.";
 const REREAD: &str = "Reread the relevant part of the file and copy the exact text into old.";
 const ANCHORS: usize = 8;
