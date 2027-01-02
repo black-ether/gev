@@ -1,8 +1,8 @@
 Agent: Pi
 Start time: 2027-01-02 08:08:38 +0800
-End time:
+End time: 2027-01-02 08:19:47 +0800
 
-- Outcome:
+- Outcome: All five Part A refinement items are implemented and verified on native Windows on `feat/edit-native-cli`. Schema refusals are bounded and actionable with a compact example, success results are concise with post-edit coordinates, commit-boundary observation windows are marked unavailable instead of false modifications, and direct diff headers use the supplied path. The branch is pushed at the closing commit.
 
 ## Requirements checklist
 
@@ -11,8 +11,8 @@ End time:
 - [x] 3. Improve successful edit responses with readable paths, replacement counts, and resulting line coordinates; keep them concise without diff bodies.
 - [x] 4. Detect Git comparison baseline changes in observed file-change windows and mark them unavailable/unreliable instead of reporting baseline transitions as modifications; preserve direct edit evidence and ordinary shell observation.
 - [x] 5. Correct direct edit diff headers to use the supplied path in safely displayed headers per design §7.2.
-- [ ] Retain strict exact matching, execution barriers, recording contracts and profile behavior; do not implement Part B, context compaction, Gevh changes or broader filesystem monitoring.
-- [ ] Run focused verification and report changes; preserve the existing Part A implementation branch.
+- [x] Retain strict exact matching, execution barriers, recording contracts and profile behavior; do not implement Part B, context compaction, Gevh changes or broader filesystem monitoring.
+- [x] Run focused verification and report changes; preserve the existing Part A implementation branch.
 
 ## What changed
 
@@ -32,15 +32,25 @@ End time:
 
 ## Verification
 
-- `cargo test --manifest-path ai/Cargo.toml --lib edit::tests`: 17 passed, including new `schema_refusals_name_encoded_and_separated_shapes_without_echoing_values`.
-- `cargo test --manifest-path ai/Cargo.toml --test ai_native_wire native_edit_fragments`: 1 passed.
-- `cargo test --manifest-path ai/Cargo.toml --lib edit::tests`: 19 passed, including post-edit coordinates, deletion location, readable Windows path and coordinate cap.
-- `cargo test --manifest-path cli/Cargo.toml --test cli_ask production_native_edit_works_with_default_flags_and_both_shell_opt_outs`: 1 passed (also asserts the description example and new result wording).
-- `cargo test --manifest-path ai/Cargo.toml --test se1_shell_file_tracking`: 9 passed, including the new commit-boundary regression and preserved direct edit/subsequent shell observation.
-- `cargo test --manifest-path ai/Cargo.toml --lib edit::evidence::tests`: 4 passed, including supplied Windows/relative/control-bearing header cases.
-- `cargo test --manifest-path ai/Cargo.toml --test se1_embedded_log edit_sidecars_are_ordered_scrubbed_and_independent_of_the_edit_outcome`: 1 passed.
-- `cargo test --manifest-path cli/Cargo.toml --test cli_ask production_native_edit_works_with_default_flags_and_both_shell_opt_outs`: 1 passed (asserts sidecar headers).
+- The session study supplied the defect reproductions (double-encoded and split-pair echoes, canonical verbatim path results, commit-boundary false `+195 −0`, and `a/`/`b/` escaped headers). Regression tests now pin each corrected behavior.
+- Native Windows MSVC, Rust 1.100.0:
+  - `cargo test --manifest-path ai/Cargo.toml --lib`: 817 passed, 0 failed.
+  - `ai_native_wire`: 26 passed.
+  - `se1_shell_file_tracking`: 9 passed, including commit-boundary unavailable marker with preserved direct edit and later shell observation.
+  - `se1_shell_native`: 17 passed.
+  - `se1_shell_parallel`: 11 passed.
+  - `se1_embedded_log`: 7 passed.
+  - `se1_shell_recording`: 2 passed.
+  - `cli_ask`: 46 passed.
+  - `cargo check --manifest-path ai/Cargo.toml --all-targets`, `cargo check --manifest-path cli/Cargo.toml --all-targets` and `git diff --check`: passed.
+- Targeted per-item tests also passed during development: exact-edit schema/response/evidence tests (19 edit unit tests, 4 evidence tests) and the focused CLI edit sidecar/result test.
+- Not run: other unaffected ai/cli integration targets and tui tests; full-matrix CI was not dispatched; live-provider smoke was not run.
 
 ## Left over
+
+- No task-owned scratch or temporary files remain.
+- Pre-existing owner edit to `AGENTS.md` was present before this task and remains uncommitted/unowned by this task.
+- Working tree is clean at the closing commit aside from that pre-existing `AGENTS.md` modification.
+- Branch `feat/edit-native-cli` is preserved and pushed with the five refinement commits plus this closing commit.
 
 ## Original prompt
