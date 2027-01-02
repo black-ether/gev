@@ -291,6 +291,10 @@ fn assert_edit_sidecar(dir: &std::path::Path, before: &[u8], after: &[u8]) {
     let old = std::str::from_utf8(before).unwrap().trim_end_matches(['\r', '\n']);
     let new = std::str::from_utf8(after).unwrap().trim_end_matches(['\r', '\n']);
     assert!(diff.contains(&format!("\n-{old}\n")) && diff.contains(&format!("\n+{new}\n")));
+    assert!(
+        diff.starts_with("--- edit-fixture.txt\n+++ edit-fixture.txt\n@@"),
+        "{diff}"
+    );
     assert!(!diff.contains('\r'));
 }
 

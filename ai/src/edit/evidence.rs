@@ -155,18 +155,10 @@ fn render(
     if changes.is_empty() {
         return Ok(());
     }
-    for side in ["a", "b"] {
-        let prefix = if side == "a" { "---" } else { "+++" };
-        let path = format!("{side}/{}", supplied_path.display());
-        if path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\\' | '"'))
-        {
-            let escaped = serde_json::to_string(&path).expect("string is serializable");
-            writeln!(out, "{prefix} {escaped}")?;
-        } else {
-            writeln!(out, "{prefix} {path}")?;
-        }
+    let supplied = supplied_path.to_string_lossy();
+    let shown = crate::edit::summary_path(&supplied);
+    for prefix in ["---", "+++"] {
+        writeln!(out, "{prefix} {shown}")?;
     }
 
     let context = |text: &str, first: usize, last: usize| {
@@ -232,7 +224,7 @@ mod tests {
     use super::*;
     use crate::client::{ExactEdit, Replacement};
 
-    fn evidence(before: &str, old: &str, new: &str) -> Evidence {
+    fn evidence_for(before: &str, old: &str, new: &str, supplied: &Path) -> Evidence {
         let dir = crate::temp::TestDir::new("edit-evidence");
         let path = Path::new("file.txt");
         std::fs::write(dir.join(path), before).unwrap();
@@ -245,7 +237,43 @@ mod tests {
         }
         .apply(Some(&dir))
         .unwrap()
-        .evidence(path, true)
+        .evidence(supplied, true)
+    }
+
+    fn evidence(before: &str, old: &str, new: &str) -> Evidence {
+        evidence_for(before, old, new, Path::new("file.txt"))
+    }
+
+    #[test]
+    fn headers_use_supplied_path_safely_without_invented_prefixes() {
+        let windows = Path::new(r"C:\Users\ncode\file.py");
+        let diff = evidence_for("a\nb\n", "b", "B", windows)
+            .diff
+            .unwrap();
+        assert!(
+            diff.starts_with(
+                "--- C:\\Users\\ncode\\file.py\n+++ C:\\Users\\ncode\\file.py\n@@"
+            ),
+            "{diff}"
+        );
+        assert!(!diff.contains("a/C:") && !diff.contains("b/C:"));
+        assert!(!diff.contains(r"\\"), "escaped backslashes remain single: {diff}");
+
+        let diff = evidence_for("a\nb\n", "b", "B", Path::new("src/main.rs"))
+            .diff
+            .unwrap();
+        assert!(
+            diff.starts_with("--- src/main.rs\n+++ src/main.rs\n@@"),
+            "{diff}"
+        );
+
+        let diff = evidence_for("a\nb\n", "b", "B", Path::new("bad\npath.rs"))
+            .diff
+            .unwrap();
+        let mut lines = diff.lines();
+        assert_eq!(lines.next(), Some(r#"--- "bad\npath.rs""#));
+        assert_eq!(lines.next(), Some(r#"+++ "bad\npath.rs""#));
+        assert!(lines.next().is_some_and(|line| line.starts_with("@@")));
     }
 
     #[test]
