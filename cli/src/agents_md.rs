@@ -257,6 +257,9 @@ mod tests {
         write(&leaf.join("AGENTS.md"), "leaf");
         let home = dir.join("home");
         let loaded = load_from(true, Some(&leaf), Some(&home));
+        // Compare only the fixture tree: a host machine may have a real
+        // AGENTS.md above the temp root, and the walk to filesystem root
+        // correctly loads it before these fixture files.
         let paths = relative(&loaded.files, &dir);
         assert_eq!(
             paths,
@@ -272,7 +275,7 @@ mod tests {
     fn no_agents_md_found_yields_nothing_and_no_announce() {
         let dir = TestDir::new("agents-none");
         let cwd = dir.join("empty");
-        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
         let home = dir.join("home");
         let loaded = load_from(true, Some(&cwd), Some(&home));
         assert!(loaded.files.is_empty());
