@@ -307,12 +307,34 @@ pub(crate) fn note_count(request: &serde_json::Value) -> usize {
         .count()
 }
 
-pub(crate) fn trim_note_for(ids: &[&str]) -> String {
-    let first = ids.first().copied().unwrap_or("");
-    format!(
-        "[system note] The tool result(s) above are long: {}. For each, first add a summary in this format:\n<tool_result_sum call=\"{first}\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task.",
-        ids.join(", ")
-    )
+pub(crate) fn trim_note_for(outputs: &[&str]) -> String {
+    let mut out = String::from(
+        "[system note] Long tool results above — replace ... in each block with a short summary:",
+    );
+    for (index, text) in outputs.iter().enumerate() {
+        let alias = format!("call_{}", index + 1);
+        let mut lines: Vec<&str> = text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        if text.ends_with('\n') {
+            lines.pop();
+        }
+        let bytes = text.len();
+        let size = if bytes < 1024 {
+            format!("{bytes}B")
+        } else {
+            format!("{}KB", (bytes + 512) / 1024)
+        };
+        out.push_str(&format!(
+            "\n{alias} ({size}, {} lines): <tool_result_sum call=\"{alias}\">...</tool_result_sum>",
+            lines.len()
+        ));
+    }
+    out.push_str(
+        "\nFor a result needing full output, reply \"keep all\"; if irrelevant, explain why. Then continue.",
+    );
+    out
 }
 
 pub(crate) fn trim_notes_of(body: &[u8]) -> Vec<String> {
@@ -323,7 +345,7 @@ pub(crate) fn trim_notes_of(body: &[u8]) -> Vec<String> {
         .iter()
         .filter(|message| message["role"] == "user")
         .filter_map(|message| message["content"].as_str())
-        .filter(|content| content.starts_with("[system note] The tool result(s) above are long:"))
+        .filter(|content| content.starts_with("[system note] Long tool results above"))
         .map(str::to_string)
         .collect()
 }
@@ -335,7 +357,8 @@ pub(crate) fn assert_no_in_result_note(content: &str) {
         "solicitation note inside result: {content}"
     );
     assert!(
-        !content.contains("The tool result(s) above are long"),
+        !content.contains("The tool result(s) above are long")
+            && !content.contains("Long tool results above"),
         "note text inside result: {content}"
     );
     assert!(

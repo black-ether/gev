@@ -149,6 +149,7 @@ pub(super) struct Outbound {
     /// Pending tool-result call IDs whose full first presentation actually
     /// survived trimming in this dispatch.
     pub(super) presented_pending: Vec<String>,
+    pub(super) trim_aliases: Vec<(String, String)>,
     result_positions: Vec<(InvocationId, usize)>,
 }
 
@@ -673,7 +674,7 @@ impl Session {
     fn trim_candidates(
         &self,
         policy: &segments::SegmentPolicy,
-    ) -> (HashMap<String, String>, Vec<String>) {
+    ) -> (HashMap<String, String>, Vec<tool_trims::NotedResult>) {
         let mut expected = HashMap::new();
         let mut noted_order = Vec::new();
         if !policy.trim_enabled() {
@@ -696,7 +697,11 @@ impl Session {
                             call_id.clone(),
                             tool_trims::first_presentation(call_id, &result.bounded_text),
                         );
-                        noted_order.push(call_id.clone());
+                        noted_order.push(tool_trims::NotedResult {
+                            call_id: call_id.clone(),
+                            bytes: result.bounded_text.len(),
+                            lines: tool_trims::output_lines(&result.bounded_text).len(),
+                        });
                     }
                 }
             }
@@ -713,7 +718,7 @@ impl Session {
         management_enabled: bool,
         trim_policy: &segments::SegmentPolicy,
         noted: &HashSet<String>,
-        noted_order: &[String],
+        noted_order: &[tool_trims::NotedResult],
     ) -> Projection {
         let history = &self.history;
         let trim_enabled = trim_policy.trim_enabled();
@@ -853,7 +858,10 @@ impl Session {
         } else {
             (HashMap::new(), Vec::new())
         };
-        let noted_trims: HashSet<String> = noted_order.iter().cloned().collect();
+        let noted_trims: HashSet<String> = noted_order
+            .iter()
+            .map(|entry| entry.call_id.clone())
+            .collect();
         let system = self.turn_system(cfg);
         let shell = if advertised.shell {
             let scope = self.exec_scope.as_ref();
@@ -1048,6 +1056,7 @@ impl Session {
                 self.tool_trims.mark_pending(call_id);
             }
         }
+        let trim_aliases = tool_trims::aliases_from_noted(&noted_order);
         Ok(Outbound {
             typed,
             body,
@@ -1056,6 +1065,7 @@ impl Session {
             collapses: collapse_reports,
             fileless_warnings: warnings,
             presented_pending,
+            trim_aliases,
             result_positions,
         })
     }

@@ -33,7 +33,6 @@ impl State {
 pub(crate) struct Block {
     pub span: Range<usize>,
     pub call_id: String,
-    pub keep: Option<String>,
     pub summary: String,
     pub valid: bool,
 }
@@ -44,11 +43,24 @@ pub(crate) struct ParsedResponse {
     pub standalone_keep_all: Option<Range<usize>>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NotedResult {
+    pub call_id: String,
+    pub bytes: usize,
+    pub lines: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PresentedBatch {
+    pub pending: Vec<String>,
+    pub aliases: HashMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tracker {
     states: HashMap<String, State>,
     consumed: HashMap<usize, Vec<Range<usize>>>,
-    presented: Option<Vec<String>>,
+    presented: Option<PresentedBatch>,
 }
 
 impl Tracker {
@@ -81,15 +93,22 @@ impl Tracker {
         self.states.insert(call_id.to_string(), state);
     }
 
-    pub(crate) fn begin_dispatch(&mut self, presented: Vec<String>) {
-        self.presented = Some(presented);
+    pub(crate) fn begin_dispatch(
+        &mut self,
+        presented: Vec<String>,
+        aliases: Vec<(String, String)>,
+    ) {
+        self.presented = Some(PresentedBatch {
+            pending: presented,
+            aliases: aliases.into_iter().collect(),
+        });
     }
 
     pub(crate) fn fail_dispatch(&mut self) {
         self.presented = None;
     }
 
-    pub(crate) fn take_presented(&mut self) -> Option<Vec<String>> {
+    pub(crate) fn take_presented(&mut self) -> Option<PresentedBatch> {
         self.presented.take()
     }
 
@@ -304,14 +323,41 @@ pub(crate) fn output_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-pub(crate) fn solicitation_note(call_ids: &[String]) -> String {
-    let Some(first) = call_ids.first() else {
+pub(crate) fn aliases_from_noted(noted: &[NotedResult]) -> Vec<(String, String)> {
+    noted
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (format!("call_{}", index + 1), entry.call_id.clone()))
+        .collect()
+}
+
+pub(crate) fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else {
+        format!("{}KB", (bytes + 512) / 1024)
+    }
+}
+
+pub(crate) fn solicitation_note(noted: &[NotedResult]) -> String {
+    if noted.is_empty() {
         return String::new();
-    };
-    let listed = call_ids.join(", ");
-    format!(
-        "[system note] The tool result(s) above are long: {listed}. For each, first add a summary in this format:\n<tool_result_sum call=\"{first}\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
-    )
+    }
+    let mut out = String::from(
+        "[system note] Long tool results above — replace ... in each block with a short summary:",
+    );
+    for (index, entry) in noted.iter().enumerate() {
+        let alias = format!("call_{}", index + 1);
+        out.push_str(&format!(
+            "\n{alias} ({}, {} lines): <tool_result_sum call=\"{alias}\">...</tool_result_sum>",
+            format_size(entry.bytes),
+            entry.lines
+        ));
+    }
+    out.push_str(
+        "\nFor a result needing full output, reply \"keep all\"; if irrelevant, explain why. Then continue.",
+    );
+    out
 }
 
 pub(crate) fn first_presentation(call_id: &str, text: &str) -> String {
@@ -356,83 +402,78 @@ pub(crate) fn replacement(
     out
 }
 
-fn parse_attributes(raw: &str) -> Option<HashMap<String, String>> {
+fn parse_attributes(raw: &str) -> HashMap<String, String> {
     let bytes = raw.as_bytes();
+    let len = bytes.len();
     let mut index = 0usize;
     let mut attrs = HashMap::new();
-    while index < bytes.len() {
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+    while index < len {
+        while index < len
+            && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/' || bytes[index] == b'>')
+        {
             index += 1;
         }
-        if index >= bytes.len() {
+        if index >= len {
             break;
         }
         let key_start = index;
-        while index < bytes.len()
+        while index < len
             && !bytes[index].is_ascii_whitespace()
             && bytes[index] != b'='
+            && bytes[index] != b'/'
+            && bytes[index] != b'>'
         {
             index += 1;
         }
         if index == key_start {
-            return None;
-        }
-        let key = &raw[key_start..index];
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
-        }
-        if index >= bytes.len() || bytes[index] != b'=' {
-            return None;
-        }
-        index += 1;
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index >= bytes.len() || (bytes[index] != b'"' && bytes[index] != b'\'') {
-            return None;
-        }
-        let quote = bytes[index];
-        index += 1;
-        let value_start = index;
-        while index < bytes.len() && bytes[index] != quote {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            return None;
-        }
-        let value = raw[value_start..index].to_string();
-        index += 1;
-        if !matches!(key, "call" | "keep") {
-            return None;
-        }
-        if attrs.insert(key.to_string(), value).is_some() {
-            return None;
-        }
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index < bytes.len() && bytes[index] != b'=' && bytes[index].is_ascii_whitespace() {
             continue;
         }
+        let key = &raw[key_start..index];
+        while index < len && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= len || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < len && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= len {
+            break;
+        }
+        let value = if bytes[index] == b'"' || bytes[index] == b'\'' {
+            let quote = bytes[index];
+            index += 1;
+            let value_start = index;
+            while index < len && bytes[index] != quote {
+                index += 1;
+            }
+            let value = raw[value_start..index].to_string();
+            if index < len {
+                index += 1;
+            }
+            value
+        } else {
+            let value_start = index;
+            while index < len && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            raw[value_start..index]
+                .strip_suffix('/')
+                .unwrap_or(&raw[value_start..index])
+                .to_string()
+        };
+        if !key.is_empty() && !attrs.contains_key(key) {
+            attrs.insert(key.to_string(), value);
+        }
     }
-    Some(attrs)
+    attrs
 }
 
 fn find_tag_end(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (offset, &byte) in bytes[start..].iter().enumerate() {
-        if let Some(active) = quote {
-            if byte == active {
-                quote = None;
-            }
-        } else if byte == b'"' || byte == b'\'' {
-            quote = Some(byte);
-        } else if byte == b'>' {
-            return Some(start + offset);
-        }
-    }
-    None
+    text[start..].find('>').map(|offset| start + offset)
 }
 
 pub(crate) fn parse_response(text: &str) -> ParsedResponse {
@@ -460,19 +501,15 @@ pub(crate) fn parse_response(text: &str) -> ParsedResponse {
         };
         let close_start = body_start + close_rel;
         let span_end = close_start + CLOSE.len();
-        if let Some(attrs) = attrs {
-            if let Some(call_id) = attrs.get("call").filter(|id| !id.is_empty()) {
-                let summary = text[body_start..close_start].trim().to_string();
-                let valid = !summary.is_empty();
-                parsed.blocks.push(Block {
-                    span: start..span_end,
-                    call_id: call_id.clone(),
-                    keep: attrs.get("keep").cloned(),
-                    summary,
-                    valid,
-                });
-            }
-        }
+        let call_id = attrs.get("call").cloned().unwrap_or_default();
+        let summary = text[body_start..close_start].trim().to_string();
+        let valid = !summary.is_empty();
+        parsed.blocks.push(Block {
+            span: start..span_end,
+            call_id,
+            summary,
+            valid,
+        });
         cursor = span_end;
     }
     let mut line_start = 0usize;
@@ -492,62 +529,6 @@ pub(crate) fn parse_response(text: &str) -> ParsedResponse {
         line_start = line_end;
     }
     parsed
-}
-
-pub(crate) enum KeepSpec {
-    All,
-    Ranges(Vec<(usize, usize)>),
-}
-
-pub(crate) fn parse_keep(raw: &str, line_count: usize) -> Result<KeepSpec, ()> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(());
-    }
-    if trimmed.eq_ignore_ascii_case("all") {
-        return Ok(KeepSpec::All);
-    }
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut previous_end = 0usize;
-    for item in trimmed.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err(());
-        }
-        let (start_text, end_text) = match item.split_once('-') {
-            Some((start, end)) => {
-                if end.contains('-') {
-                    return Err(());
-                }
-                (start.trim(), Some(end.trim()))
-            }
-            None => (item, None),
-        };
-        let parse_number = |part: &str| -> Result<usize, ()> {
-            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(());
-            }
-            let value = part.parse::<usize>().map_err(|_| ())?;
-            if value == 0 {
-                return Err(());
-            }
-            Ok(value)
-        };
-        let start = parse_number(start_text)?;
-        let end = match end_text {
-            Some(end) => parse_number(end)?,
-            None => start,
-        };
-        if start > end || end > line_count || start <= previous_end {
-            return Err(());
-        }
-        ranges.push((start, end));
-        previous_end = end;
-    }
-    if ranges.is_empty() {
-        return Err(());
-    }
-    Ok(KeepSpec::Ranges(ranges))
 }
 
 pub(crate) fn consume_block_span(text: &str, span: &Range<usize>) -> Range<usize> {
@@ -702,45 +683,51 @@ mod tests {
     }
 
     #[test]
-    fn solicitation_note_names_calls_in_order_with_first_id_example() {
+    fn solicitation_note_lists_aliases_sizes_lines_and_prefilled_templates() {
+        let noted = vec![
+            NotedResult {
+                call_id: "provider_a".to_string(),
+                bytes: 42 * 1024,
+                lines: 900,
+            },
+            NotedResult {
+                call_id: "provider_b".to_string(),
+                bytes: 9_000,
+                lines: 120,
+            },
+        ];
+        let note = solicitation_note(&noted);
+        assert!(note.contains("call_1 (42KB, 900 lines): <tool_result_sum call=\"call_1\">...</tool_result_sum>"), "{note}");
+        assert!(note.contains("call_2 (9KB, 120 lines): <tool_result_sum call=\"call_2\">...</tool_result_sum>"), "{note}");
+        assert!(!note.contains("keep=\"line ranges\""));
         assert_eq!(
-            solicitation_note(&["call_1".to_string()]),
-            "[system note] The tool result(s) above are long: call_1. For each, first add a summary in this format:\n<tool_result_sum call=\"call_1\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
-        );
-        assert_eq!(
-            solicitation_note(&["call_1".to_string(), "call_3".to_string()]),
-            "[system note] The tool result(s) above are long: call_1, call_3. For each, first add a summary in this format:\n<tool_result_sum call=\"call_1\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
+            aliases_from_noted(&noted),
+            vec![
+                ("call_1".to_string(), "provider_a".to_string()),
+                ("call_2".to_string(), "provider_b".to_string())
+            ]
         );
         assert_eq!(solicitation_note(&[]), "");
     }
 
     #[test]
-    fn keep_parsing_validates_bounds_order_and_overlaps() {
-        assert!(matches!(parse_keep("all", 10).unwrap(), KeepSpec::All));
-        assert!(matches!(parse_keep(" ALL ", 10).unwrap(), KeepSpec::All));
-        assert!(matches!(
-            parse_keep("1, 3-4, 6", 10).unwrap(),
-            KeepSpec::Ranges(ranges) if ranges == vec![(1, 1), (3, 4), (6, 6)]
-        ));
-        for invalid in [
-            "", "0", "1,0", "11", "1-11", "5-3", "3-4,2", "1-3,2-4", "a", "1-2-3", ",",
-        ] {
-            assert!(parse_keep(invalid, 10).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn parse_response_finds_blocks_standalone_and_preserves_foreign_prose() {
-        let text = "Prose\n<tool_result_sum call=\"call_1\" keep=\"1-2, 4\">Short one.</tool_result_sum>\nkeep all\n";
+    fn parse_response_is_loose_and_ignores_keep_attribute() {
+        let text = "Prose\n<tool_result_sum call=call_1 keep=\"1-2, 4\">Short one.</tool_result_sum>\n<tool_result_sum call='call_2'>Two.</tool_result_sum>\nkeep all\n";
         let parsed = parse_response(text);
-        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks.len(), 2);
         assert_eq!(parsed.blocks[0].call_id, "call_1");
-        assert_eq!(parsed.blocks[0].keep.as_deref(), Some("1-2, 4"));
         assert_eq!(parsed.blocks[0].summary, "Short one.");
         assert!(parsed.blocks[0].valid);
-        assert_eq!(parsed.standalone_keep_all, Some(text.find("keep all").unwrap()..text.len()));
+        assert_eq!(parsed.blocks[1].call_id, "call_2");
+        assert_eq!(parsed.blocks[1].summary, "Two.");
+        assert!(parsed.standalone_keep_all.is_some());
         assert!(!parse_response("<tool_result_sum call=\"c\">   </tool_result_sum>").blocks[0]
             .valid);
+        assert_eq!(
+            parse_response("<tool_result_sum>No call attr.</tool_result_sum>").blocks[0]
+                .call_id,
+            ""
+        );
     }
 
     #[test]
@@ -794,7 +781,7 @@ mod tests {
         assert!(tracker.is_unresolved("call_1"));
         tracker.mark_pending("call_1");
         assert!(!tracker.state("call_1").unwrap().is_resolved());
-        tracker.begin_dispatch(vec!["call_1".to_string()]);
+        tracker.begin_dispatch(vec!["call_1".to_string()], vec![("call_1".to_string(), "call_1".to_string())]);
         tracker.fail_dispatch();
         assert!(tracker.take_presented().is_none());
         assert_eq!(tracker.state("call_1"), Some(&State::Pending));

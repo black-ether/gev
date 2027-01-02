@@ -1584,9 +1584,8 @@ mod tests {
         assert!(joined.contains(&dir.join("trimmed-results").join("call_trimmed.txt").display().to_string()));
         assert!(joined.contains("[tool result: call_pending]\n"));
         assert!(joined.contains(super::super::segments::SOLICITATION_NOTE));
-        assert!(joined.contains(&super::super::tool_trims::solicitation_note(&[
-            "call_pending".to_string()
-        ])));
+        assert!(joined.contains("call_1 ("));
+        assert!(joined.contains("<tool_result_sum call=\"call_1\">...</tool_result_sum>"));
         assert!(!joined.contains("CONSUMED_BLOCK_MARKER"));
     }
 
@@ -1863,7 +1862,9 @@ mod tests {
             bounded_text: bounded,
             artifact: None,
         }]));
-        resumed.tool_trims.begin_dispatch(vec![call_id.to_string()]);
+        resumed
+            .tool_trims
+            .begin_dispatch(vec![call_id.to_string()], Vec::new());
         let mut trim_outcomes = Vec::new();
         let trim_response =
             format!("<tool_result_sum call=\"{call_id}\" keep=\"1-2\">Pinned trim summary.</tool_result_sum>");

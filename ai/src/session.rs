@@ -14,6 +14,7 @@ pub use file_tracking::{
 pub use crate::usage::UsageSums;
 mod observation;
 pub use observation::*;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1909,34 +1910,56 @@ impl Session {
         assistant_index: Option<usize>,
         outcomes: &mut Vec<Outcome>,
     ) {
-        let Some(presented) = self.tool_trims.take_presented() else {
+        let Some(batch) = self.tool_trims.take_presented() else {
             return;
         };
         if !self.segment_policy().trim_enabled() {
             return;
         }
-        if presented.is_empty() {
+        let pending: Vec<String> = batch
+            .pending
+            .into_iter()
+            .filter(|call_id| self.tool_trims.is_unresolved(call_id))
+            .collect();
+        if pending.is_empty() {
             return;
         }
         let parsed = tool_trims::parse_response(text);
-        let presented_count = presented.len();
-        let mut consumed_spans: Vec<std::ops::Range<usize>> = Vec::new();
-        for call_id in presented {
-            if !self.tool_trims.is_unresolved(&call_id) {
-                continue;
+        let mut grouped: HashMap<String, Vec<&tool_trims::Block>> = HashMap::new();
+        let mut unmatched: Vec<&tool_trims::Block> = Vec::new();
+        for block in &parsed.blocks {
+            let resolved = if pending.iter().any(|id| id == &block.call_id) {
+                Some(block.call_id.clone())
+            } else if let Some(real) = batch.aliases.get(&block.call_id) {
+                pending
+                    .iter()
+                    .any(|id| id == real)
+                    .then(|| real.clone())
+            } else {
+                None
+            };
+            match resolved {
+                Some(call_id) => grouped.entry(call_id).or_default().push(block),
+                None => unmatched.push(block),
             }
-            let blocks: Vec<&tool_trims::Block> = parsed
-                .blocks
-                .iter()
-                .filter(|block| block.call_id == call_id)
-                .collect();
+        }
+        if pending.len() == 1 && !grouped.contains_key(&pending[0]) && !unmatched.is_empty() {
+            grouped.insert(pending[0].clone(), unmatched);
+        }
+        let pending_count = pending.len();
+        let mut consumed_spans: Vec<std::ops::Range<usize>> = Vec::new();
+        for call_id in pending {
+            let blocks: &[&tool_trims::Block] = grouped
+                .get(&call_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if blocks.len() > 1 {
                 self.tool_trims
                     .set_state(&call_id, tool_trims::State::Declined);
                 continue;
             }
-            let Some(block) = blocks.first() else {
-                if presented_count == 1 {
+            let Some(block) = blocks.first().copied() else {
+                if pending_count == 1 {
                     if let Some(standalone) = parsed.standalone_keep_all.clone() {
                         self.tool_trims.set_state(&call_id, tool_trims::State::KeptAll);
                         consumed_spans.push(standalone);
@@ -1957,26 +1980,7 @@ impl Session {
                     .set_state(&call_id, tool_trims::State::Declined);
                 continue;
             };
-            let line_count = tool_trims::output_lines(&bounded_text).len();
-            let keep = match &block.keep {
-                None => tool_trims::KeepSpec::Ranges(Vec::new()),
-                Some(raw) => match tool_trims::parse_keep(raw, line_count) {
-                    Ok(spec) => spec,
-                    Err(_) => {
-                        self.tool_trims
-                            .set_state(&call_id, tool_trims::State::Declined);
-                        continue;
-                    }
-                },
-            };
-            let keep_ranges = match keep {
-                tool_trims::KeepSpec::All => {
-                    self.tool_trims.set_state(&call_id, tool_trims::State::KeptAll);
-                    consumed_spans.push(tool_trims::consume_block_span(text, &block.span));
-                    continue;
-                }
-                tool_trims::KeepSpec::Ranges(ranges) => ranges,
-            };
+            let keep_ranges: Vec<(usize, usize)> = Vec::new();
             let summary = block.summary.clone();
             let Ok(dir) = self.trimmed_results_dir() else {
                 self.tool_trims
@@ -1984,12 +1988,6 @@ impl Session {
                 continue;
             };
             let candidate = tool_trims::candidate_saved_path(&dir, &call_id);
-            let total_lines = tool_trims::output_lines(&bounded_text).len();
-            let covered_lines: usize = keep_ranges
-                .iter()
-                .map(|&(start, end)| end.saturating_sub(start).saturating_add(1))
-                .sum();
-            let covers_every_line = !keep_ranges.is_empty() && covered_lines == total_lines;
             let prospective = tool_trims::replacement(
                 &call_id,
                 &bounded_text,
@@ -1997,7 +1995,7 @@ impl Session {
                 &keep_ranges,
                 &candidate,
             );
-            if !covers_every_line && prospective.len() >= bounded_text.len() {
+            if prospective.len() >= bounded_text.len() {
                 self.tool_trims
                     .set_state(&call_id, tool_trims::State::Declined);
                 continue;
@@ -2022,7 +2020,7 @@ impl Session {
                 &keep_ranges,
                 &saved,
             );
-            if !covers_every_line && rendered.len() >= bounded_text.len() {
+            if rendered.len() >= bounded_text.len() {
                 let _ = std::fs::remove_file(&saved);
                 self.tool_trims
                     .set_state(&call_id, tool_trims::State::Declined);
@@ -2301,8 +2299,10 @@ impl Session {
             self.segments.begin_dispatch();
             self.round_recovery_attempted = false;
         }
-        self.tool_trims
-            .begin_dispatch(outbound.presented_pending.clone());
+        self.tool_trims.begin_dispatch(
+            outbound.presented_pending.clone(),
+            outbound.trim_aliases.clone(),
+        );
         self.turn_request_seq += 1;
         if self.turn_summary_active {
             self.turn_summary.requests = self.turn_summary.requests.saturating_add(1);
@@ -4048,7 +4048,7 @@ mod trim_tests {
         session.tool_trims.mark_pending("call_small");
         session
             .tool_trims
-            .begin_dispatch(vec!["call_small".to_string()]);
+            .begin_dispatch(vec!["call_small".to_string()], Vec::new());
         let mut outcomes = Vec::new();
         session.resolve_tool_result_trims(
             &format!(
@@ -4087,7 +4087,7 @@ mod trim_tests {
         session.tool_trims.mark_pending("call_art");
         session
             .tool_trims
-            .begin_dispatch(vec!["call_art".to_string()]);
+            .begin_dispatch(vec!["call_art".to_string()], Vec::new());
         let mut outcomes = Vec::new();
         session.resolve_tool_result_trims(
             "<tool_result_sum call=\"call_art\">Artifact summary.</tool_result_sum>",
