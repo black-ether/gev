@@ -2111,15 +2111,21 @@ impl Session {
                 "error_kind": error,
                 "artifact_status": artifact_status.as_str(),
             });
-            if batch.calls()[index].name == EDIT_TOOL_NAME {
+            let call = &batch.calls()[index];
+            if call.name == EDIT_TOOL_NAME {
                 payload["tool"] = EDIT_TOOL_NAME.into();
                 payload["batch_id"] = batch.batch_id.into();
+                let refusal = match error {
+                    Some(ToolResultError::InvalidArguments) => RangeDetails::refused_call(call, "schema"),
+                    Some(ToolResultError::Custody) => RangeDetails::refused_call(call, "custody"),
+                    _ => None,
+                };
+                if let Some(details) = range_details.or(refusal.as_ref()) {
+                    payload["range_edit"] = serde_json::json!(details);
+                }
             }
             if let Some(artifact) = &result.artifact {
                 payload["artifact"] = serde_json::json!(artifact);
-            }
-            if let Some(details) = range_details {
-                payload["range_edit"] = serde_json::json!(details);
             }
             log.native_activity(batch.origin.turn, "native_result", &payload);
         }

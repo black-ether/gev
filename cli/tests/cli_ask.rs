@@ -412,6 +412,40 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
     let boundary = |first, last| json!({
         "op":"inspect", "source":{"path":"range.txt","start":2,"end":3,"first":first,"last":last}
     });
+    let unmatched = |start, end| json!({
+        "op":"delete", "source":{"path":"range.txt", "start":start, "end":end,
+            "fingerprint":"rf1.2.00000000000000000000000000000000"}
+    });
+    let failure_cases = [
+        ("content", unmatched(1, 2), "source_fingerprint_mismatch"),
+        ("line-count", unmatched(1, 1), "range_line_count_mismatch"),
+        ("out-of-bounds", unmatched(40, 41), "range_out_of_bounds"),
+        ("schema", json!({"op":"delete","source":{"path":"range.txt","start":1,"end":1}}), "schema"),
+        ("missing-file", json!({"op":"inspect","source":{
+            "path":"missing.txt","start":1,"end":1,"first":"","last":""
+        }}), "io"),
+        ("invalid-utf8", json!({"op":"inspect","source":{
+            "path":"invalid.txt","start":1,"end":1,"first":"","last":""
+        }}), "invalid_utf8"),
+        #[cfg(windows)]
+        ("commit-io", json!({"op":"delete","source":{
+            "path":"locked.txt","start":1,"end":2,"fingerprint":proof
+        }}), "commit_io"),
+    ];
+    let head = format!("rf1.1.{}", &gev_ai::ailog::sha256_hex(b"head\r\n")[..32]);
+    let mut mutation_batch = vec![
+        edit(0, "move", json!({"op":"move", "source":source(2, 3),
+            "destination":{"path":"range.txt", "before":1, "anchor":"head"}})),
+        edit(1, "copy", json!({"op":"copy", "source":source(1, 2),
+            "destination":{"path":"./range.txt", "before":4, "anchor":"end"}})),
+        edit(2, "stale", json!({"op":"delete", "source":source(40, 41)})),
+        edit(3, "shifted", json!({"op":"delete", "source":{
+            "path":"range.txt","start":1,"end":1,"fingerprint":head
+        }})),
+    ];
+    for (id, call, _) in &failure_cases {
+        mutation_batch.push(edit(mutation_batch.len(), id, call.clone()));
+    }
     let stub = shell_stub(vec![
         native_shell_reply(&[
             edit(0, "wrong-first", boundary("wrong", "B")),
@@ -419,13 +453,7 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
             edit(2, "wrong-both", boundary("wrong", "wrong")),
             edit(3, "inspect", boundary("A", "B")),
         ]),
-        native_shell_reply(&[
-            edit(0, "move", json!({"op":"move", "source":source(2, 3),
-                "destination":{"path":"range.txt", "before":1, "anchor":"head"}})),
-            edit(1, "copy", json!({"op":"copy", "source":source(1, 2),
-                "destination":{"path":"./range.txt", "before":4, "anchor":"end"}})),
-            edit(2, "stale", json!({"op":"delete", "source":source(40, 41)})),
-        ]),
+        native_shell_reply(&mutation_batch),
         sse_reply(REPLY),
     ]);
     let home = shell_home(&stub);
@@ -436,6 +464,20 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
     let copied = b"A\r\nB\nhead\r\nA\r\nB\nend";
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, before).unwrap();
+    std::fs::write(file.with_file_name("invalid.txt"), [0xff]).unwrap();
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let path = file.with_file_name("locked.txt");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    };
     let output = shell_command(&home, &["--no-shell", "question"], &[("GEV_AI_LOG_DIR", logs.as_path())])
         .stdin(std::process::Stdio::null())
         .output()
@@ -443,6 +485,13 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert_eq!(std::fs::read(file).unwrap(), copied);
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        let mut contents = Vec::new();
+        (&locked).read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, bytes);
+    }
     assert_eq!(stub.dropped(), 0);
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 3);
@@ -477,6 +526,7 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
         let row = native_result(id);
         assert_eq!(row["status"], "refused");
         assert_eq!(row["range_edit"]["failure"], "inspect_boundary_mismatch");
+        assert_eq!(row["range_edit"]["correction_offered"], false);
         assert!(!row.to_string().contains("rf1."));
     }
     let inspect = native_result("inspect");
@@ -484,10 +534,27 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
     assert_eq!(inspect["range_edit"]["result"]["fingerprint"], proof);
     assert_eq!(inspect["range_edit"]["result"]["start"], 2);
     assert_eq!(inspect["range_edit"]["result"]["end"], 3);
+    assert!(inspect["range_edit"].get("role").is_none());
+    assert_eq!(inspect["range_edit"]["correction_offered"], false);
     let stale = native_result("stale");
     assert_eq!(stale["range_edit"]["failure"], "range_ambiguous");
     assert_eq!(stale["range_edit"]["correction_offered"], false);
     assert!(!stale.to_string().contains("rf1."));
+    let shifted = native_result("shifted");
+    assert_eq!(shifted["range_edit"]["failure"], "range_shifted");
+    assert_eq!(shifted["range_edit"]["correction_offered"], true);
+    for (id, _, expected) in &failure_cases {
+        let row = native_result(id);
+        assert_eq!(row["status"], "refused", "{id}: {row}");
+        let range = &row["range_edit"];
+        assert_eq!(range["failure"], *expected, "{id}: {row}");
+        assert_eq!(range["correction_offered"], false, "{id}: {row}");
+        assert!(range.get("role").is_none() && range.get("result").is_none(), "{id}: {row}");
+    }
+    for id in ["content", "line-count", "out-of-bounds"] {
+        assert_eq!(native_result(id)["range_edit"]["source_search"], "range_no_match");
+    }
+    assert_eq!(native_result("schema")["range_edit"]["op"], "delete");
 
     let direct: Vec<_> = rows.iter().filter(|row| row["kind"] == "edit_applied").collect();
     assert_eq!(direct.len(), 2);
@@ -496,6 +563,9 @@ fn production_guarded_range_edits_record_proof_and_one_diff_per_mutation() {
         (direct[1], "copy", moved.as_slice(), copied.as_slice(), 4, 5),
     ] {
         assert_eq!(row["range_edit"]["op"], op);
+        assert_eq!(row["range_edit"]["role"], "same_file");
+        assert_eq!(row["range_edit"]["correction_offered"], false);
+        assert_eq!(native_result(op)["range_edit"]["role"], "same_file");
         assert_eq!(row["invocation_id"], native_result(op)["invocation_id"]);
         assert_eq!(row["write_ordinal"], 1);
         assert_eq!(row["range_edit"]["result"]["start"], start);

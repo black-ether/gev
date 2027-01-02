@@ -15,7 +15,9 @@ use super::evidence::normalized;
 use super::target::{DestinationTarget, Snapshot};
 use super::{dominant_ending, normalize, utf8, write_replacement, AppliedEdit, Splicer};
 use crate::ailog::sha256_digest;
-use crate::client::{Destination, RangeEdit, RangeOperation};
+use crate::client::{
+    Destination, EditArguments, NativeArguments, NativeCall, RangeEdit, RangeOperation,
+};
 use recovery::{destination_slot, verify_source, RangeRefusal};
 
 const EXCERPT_BYTES: usize = 240;
@@ -41,12 +43,12 @@ struct RangeProof {
     fingerprint: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub(crate) struct RangeDetails {
-    op: &'static str,
-    source_path: String,
-    source_start: usize,
-    source_end: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op: Option<&'static str>,
+    #[serde(flatten)]
+    source: Option<RecordedSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     destination_before: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,7 +56,53 @@ pub(crate) struct RangeDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    correction_offered: Option<bool>,
+    source_search: Option<&'static str>,
+    correction_offered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct RecordedSource {
+    source_path: String,
+    source_start: usize,
+    source_end: usize,
+}
+
+impl RangeDetails {
+    pub(crate) fn refused_call(call: &NativeCall, failure: &'static str) -> Option<Self> {
+        let mut details = match &call.decoded_arguments {
+            Ok(NativeArguments::Edit(EditArguments::Range(edit))) => edit.details(),
+            Err(_) => {
+                // A schema refusal does not retain typed arguments. Recover only
+                // the operation label from a range-shaped request for recording.
+                let raw: serde_json::Value = serde_json::from_str(&call.arguments_json).ok()?;
+                let fields = raw.as_object()?;
+                let op = match fields.get("op") {
+                    Some(value) if value == "replace" => return None,
+                    Some(value) => match value.as_str() {
+                        Some("inspect") => Some("inspect"),
+                        Some("move") => Some("move"),
+                        Some("copy") => Some("copy"),
+                        Some("delete") => Some("delete"),
+                        Some("replace_range") => Some("replace_range"),
+                        _ => None,
+                    },
+                    None if fields.contains_key("source") || fields.contains_key("destination") => {
+                        None
+                    }
+                    None => return None,
+                };
+                Self {
+                    op,
+                    ..Self::default()
+                }
+            }
+            _ => return None,
+        };
+        details.failure = Some(failure);
+        Some(details)
+    }
 }
 
 #[derive(Debug)]
@@ -146,26 +194,37 @@ fn range_digest(bytes: &[u8]) -> [u8; 16] {
 }
 
 impl RangeEdit {
-    pub(crate) fn apply(&self, base: Option<&Path>) -> RangeOutcome {
-        let mut details = RangeDetails {
-            op: self.operation.name(),
-            source_path: self.source.path.clone(),
-            source_start: self.source.start,
-            source_end: self.source.end,
+    fn details(&self) -> RangeDetails {
+        RangeDetails {
+            op: Some(self.operation.name()),
+            source: Some(RecordedSource {
+                source_path: self.source.path.clone(),
+                source_start: self.source.start,
+                source_end: self.source.end,
+            }),
             destination_before: match &self.operation {
                 RangeOperation::Move { destination, .. }
                 | RangeOperation::Copy { destination, .. } => Some(destination.before),
                 _ => None,
             },
-            result: None,
-            failure: None,
-            correction_offered: None,
-        };
-        let result = self.execute(base, &mut details).map_err(|error| {
-            details.failure = Some(error.kind);
-            details.correction_offered = error.correction_offered;
-            error.message
-        });
+            ..RangeDetails::default()
+        }
+    }
+
+    pub(crate) fn apply(&self, base: Option<&Path>) -> RangeOutcome {
+        self.apply_with(base, || {})
+    }
+
+    fn apply_with(&self, base: Option<&Path>, before_recheck: impl FnOnce()) -> RangeOutcome {
+        let mut details = self.details();
+        let result = self
+            .execute(base, &mut details, before_recheck)
+            .map_err(|error| {
+                details.failure = Some(error.kind);
+                details.source_search = error.source_search;
+                details.correction_offered = error.correction_offered;
+                error.message
+            });
         RangeOutcome { result, details }
     }
 
@@ -173,6 +232,7 @@ impl RangeEdit {
         &self,
         base: Option<&Path>,
         details: &mut RangeDetails,
+        before_recheck: impl FnOnce(),
     ) -> Result<RangeSuccess, RangeRefusal> {
         let path = &self.source.path;
         let requested = Coordinates {
@@ -181,7 +241,7 @@ impl RangeEdit {
         };
         if let RangeOperation::Inspect { first, last } = &self.operation {
             let target = Snapshot::read_for_inspect(path, base)?;
-            let lines = LineMap::new(utf8(&target.path, &target.bytes)?);
+            let lines = read_lines(&target)?;
             let (message, proof) = inspect(&lines, requested, first, last, path)?;
             details.result = Some(proof);
             return Ok(RangeSuccess {
@@ -190,8 +250,8 @@ impl RangeEdit {
             });
         }
         let target = Snapshot::read(path, base)?;
-        let text = utf8(&target.path, &target.bytes)?;
-        let lines = LineMap::new(text);
+        let lines = read_lines(&target)?;
+        let text = lines.text;
         let shown_source = shown_path(path);
 
         let (plan, mut message) = match &self.operation {
@@ -263,8 +323,13 @@ impl RangeEdit {
             );
         }
 
-        let (path, before) =
-            target.commit(&after, alias.as_deref(), std::io::Write::write_all, || {})?;
+        let (path, before) = target.commit(
+            &after,
+            alias.as_deref(),
+            std::io::Write::write_all,
+            before_recheck,
+        )?;
+        details.role = Some("same_file");
         details.result = proof;
         Ok(RangeSuccess {
             message,
@@ -276,6 +341,12 @@ impl RangeEdit {
             }),
         })
     }
+}
+
+fn read_lines(target: &Snapshot) -> Result<LineMap<'_>, RangeRefusal> {
+    let text = utf8(&target.path, &target.bytes)
+        .map_err(|message| RangeRefusal::with_message("invalid_utf8", message))?;
+    Ok(LineMap::new(text))
 }
 
 fn shown_path(path: &str) -> String {
@@ -295,8 +366,13 @@ fn inspect(
 ) -> Result<(String, RangeProof), RangeRefusal> {
     let Coordinates { start, end } = requested;
     if start == 0 || start > end || end > lines.len() {
+        let kind = if start != 0 && start <= end {
+            "range_out_of_bounds"
+        } else {
+            "invalid_range"
+        };
         return Err(RangeRefusal::new(
-            "invalid_range",
+            kind,
             &format!(
                 "Inspect refused. Invalid source range {start}–{end}. The file has {} lines.",
                 lines.len()

@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::{range_digest, refusal, Coordinates, LineMap};
 use crate::client::{Destination, Fingerprint};
+use crate::edit::target::CommitError;
 
 const SEARCH_CANDIDATES: usize = 4096;
 const SEARCH_BYTES: usize = 16 * 1024 * 1024;
@@ -13,21 +14,27 @@ const SEARCH_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct RangeRefusal {
     pub(super) kind: &'static str,
     pub(super) message: String,
-    pub(super) correction_offered: Option<bool>,
+    pub(super) correction_offered: bool,
+    pub(super) source_search: Option<&'static str>,
 }
 
 impl RangeRefusal {
     pub(super) fn new(kind: &'static str, reason: &str) -> Self {
+        Self::with_message(kind, refusal(reason))
+    }
+
+    pub(super) fn with_message(kind: &'static str, message: String) -> Self {
         Self {
             kind,
-            message: refusal(reason),
-            correction_offered: None,
+            message,
+            correction_offered: false,
+            source_search: None,
         }
     }
 
     fn stale(kind: &'static str, reason: &str, offered: bool) -> Self {
         Self {
-            correction_offered: Some(offered),
+            correction_offered: offered,
             ..Self::new(kind, reason)
         }
     }
@@ -35,10 +42,15 @@ impl RangeRefusal {
 
 impl From<String> for RangeRefusal {
     fn from(message: String) -> Self {
-        Self {
-            kind: "file",
-            message,
-            correction_offered: None,
+        Self::with_message("io", message)
+    }
+}
+
+impl From<CommitError> for RangeRefusal {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::Io(message) => Self::with_message("commit_io", message),
+            CommitError::Changed(message) => Self::with_message("changed_during_edit", message),
         }
     }
 }
@@ -85,12 +97,17 @@ pub(super) fn verify_source(
             &format!("Invalid source range {start}–{end}. The file has {} lines. Use 1-based inclusive coordinates.", lines.len()),
         ));
     }
-    if end <= lines.len() && requested.len() == proof.lines {
+    let mismatch = if end > lines.len() {
+        "range_out_of_bounds"
+    } else if requested.len() != proof.lines {
+        "range_line_count_mismatch"
+    } else {
         let span = lines.span(requested);
         if range_digest(&lines.text.as_bytes()[span.clone()]) == proof.digest {
             return Ok(span);
         }
-    }
+        "source_fingerprint_mismatch"
+    };
 
     let result = if proof.lines <= lines.len() {
         search(
@@ -107,12 +124,15 @@ pub(super) fn verify_source(
     } else {
         SearchResult::Missing
     };
-    let (kind, diagnosis) = match result {
+    let (search_outcome, diagnosis) = match result {
         SearchResult::Unique(start) => {
             let end = start + (proof.lines - 1);
-            return Err(RangeRefusal::stale("range_shifted", &format!(
-                "Source fingerprint mismatch. The only matching range is {start}–{end}. Make a new call with source.start {start}, source.end {end}, and the original fingerprint. Check any destination anchor separately."
-            ), true));
+            return Err(RangeRefusal {
+                source_search: Some("range_shifted"),
+                ..RangeRefusal::stale("range_shifted", &format!(
+                    "Source fingerprint mismatch. The only matching range is {start}–{end}. Make a new call with source.start {start}, source.end {end}, and the original fingerprint. Check any destination anchor separately."
+                ), true)
+            });
         }
         SearchResult::Missing => ("range_no_match", "No matching block was found."),
         SearchResult::Ambiguous => ("range_ambiguous", "Several blocks match."),
@@ -122,10 +142,18 @@ pub(super) fn verify_source(
         ),
     };
     let context = requested_context(lines, requested);
-    Err(RangeRefusal::stale(kind, &format!(
-        "Source fingerprint mismatch. {diagnosis} The file has {} lines. Check the requested range {start}–{end} and call inspect on the intended range before retrying.{context}",
-        lines.len(),
-    ), false))
+    let kind = if matches!(result, SearchResult::Missing) {
+        mismatch
+    } else {
+        search_outcome
+    };
+    Err(RangeRefusal {
+        source_search: Some(search_outcome),
+        ..RangeRefusal::new(kind, &format!(
+            "Source fingerprint mismatch. {diagnosis} The file has {} lines. Check the requested range {start}–{end} and call inspect on the intended range before retrying.{context}",
+            lines.len(),
+        ))
+    })
 }
 
 fn requested_context(lines: &LineMap<'_>, requested: Coordinates) -> String {

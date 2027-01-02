@@ -45,7 +45,7 @@ fn mutation(op: &str, start: usize, end: usize, token: &str) -> Value {
     call
 }
 
-fn refused(dir: &TestDir, call: Value, failure: &str, corrected: Option<bool>) -> String {
+fn refused(dir: &TestDir, call: Value, failure: &str, corrected: bool) -> String {
     let before = fs::read(dir.join(FILE)).unwrap();
     let outcome = apply(dir, call);
     assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
@@ -206,7 +206,7 @@ fn inspect_requires_both_full_boundaries_and_bounds_its_preview() {
             &dir,
             inspect_call(1, 8, given_first, given_last),
             "inspect_boundary_mismatch",
-            None,
+            false,
         );
         assert_eq!(
             message.contains("`source.first` does not match line 1"),
@@ -217,7 +217,10 @@ fn inspect_requires_both_full_boundaries_and_bounds_its_preview() {
             last_wrong
         );
         assert!(message.contains("Current text:") && message.contains("retry inspect"));
-        assert!(message.len() < 800 && !message.contains("rf1."), "{message}");
+        assert!(
+            message.len() < 800 && !message.contains("rf1."),
+            "{message}"
+        );
     }
     let outcome = apply(&dir, inspect_call(1, 8, &first, &last));
     let result = outcome.result.unwrap();
@@ -247,7 +250,7 @@ fn inspect_requires_both_full_boundaries_and_bounds_its_preview() {
         &dir,
         inspect_call(2, 2, "", "wrong"),
         "inspect_boundary_mismatch",
-        None,
+        false,
     );
     assert!(message.contains("source.last") && !message.contains("source.first"));
     let dir = fixture(b"lone\rcontent");
@@ -264,7 +267,7 @@ fn stale_sources_never_write_and_only_proven_unique_matches_get_coordinates() {
             &dir,
             mutation("delete", start, end, &proof),
             "range_shifted",
-            Some(true),
+            true,
         );
         assert!(
             message.contains("source.start 3, source.end 4, and the original fingerprint"),
@@ -275,7 +278,7 @@ fn stale_sources_never_write_and_only_proven_unique_matches_get_coordinates() {
     for (body, kind, expected) in [
         (
             "top\nA\nDIFFERENT\nend\n",
-            "range_no_match",
+            "range_out_of_bounds",
             "No matching block",
         ),
         (
@@ -285,7 +288,7 @@ fn stale_sources_never_write_and_only_proven_unique_matches_get_coordinates() {
         ),
     ] {
         fs::write(dir.join(FILE), body).unwrap();
-        let message = refused(&dir, mutation("delete", 50, 51, &proof), kind, Some(false));
+        let message = refused(&dir, mutation("delete", 50, 51, &proof), kind, false);
         assert!(
             message.contains(expected) && message.contains("lines.") && message.contains("\"end\""),
             "{message}"
@@ -300,7 +303,7 @@ fn stale_sources_never_write_and_only_proven_unique_matches_get_coordinates() {
         &dir,
         mutation("delete", 5, 6, &proof),
         "range_search_exhausted",
-        Some(false),
+        false,
     );
     assert!(
         message.contains("before uniqueness could be established")
@@ -322,7 +325,7 @@ fn stale_sources_never_write_and_only_proven_unique_matches_get_coordinates() {
         &dir,
         mutation("delete", 3, 4, &proof),
         "range_search_exhausted",
-        Some(false),
+        false,
     );
     assert!(
         message.contains("3: \"xxx") && message.len() < 1000 && message.contains("call inspect")
@@ -335,20 +338,10 @@ fn destination_guards_are_independent_and_append_never_relocates() {
     let proof = token(&dir, 3, 3, "src", "src");
     let mut call = mutation("copy", 3, 3, &proof);
     call["destination"] = json!({"path":FILE, "before":2, "anchor":"end"});
-    let message = refused(
-        &dir,
-        call.clone(),
-        "destination_anchor_mismatch",
-        Some(true),
-    );
+    let message = refused(&dir, call.clone(), "destination_anchor_mismatch", true);
     assert!(message.contains("Current text: \"\"") && message.contains("destination.before 4"));
     call["destination"] = json!({"path":FILE, "before":5, "anchor":"first"});
-    let message = refused(
-        &dir,
-        call.clone(),
-        "destination_anchor_mismatch",
-        Some(false),
-    );
+    let message = refused(&dir, call.clone(), "destination_anchor_mismatch", false);
     assert!(message.contains("at EOF") && message.contains("last line (4): \"end\""));
     assert!(!message.contains("destination.before 1"));
     call["destination"] = json!({"path":FILE, "before":2, "anchor":""});
@@ -458,21 +451,21 @@ fn move_rejects_no_op_inside_and_distinct_targets() {
         (4, "end", "move_no_op"),
     ] {
         call["destination"] = json!({"path":FILE, "before":before, "anchor":anchor});
-        refused(&dir, call.clone(), kind, None);
+        refused(&dir, call.clone(), kind, false);
     }
     fs::write(dir.join("other"), "other\n").unwrap();
     call["destination"] = json!({"path":"other", "before":1, "anchor":"other"});
-    let message = refused(&dir, call.clone(), "cross_file_move", None);
+    let message = refused(&dir, call.clone(), "cross_file_move", false);
     assert!(
         message.contains("only within one file") && message.contains("After it succeeds, delete")
     );
     call["op"] = json!("copy");
-    refused(&dir, call.clone(), "cross_file_copy", None);
+    refused(&dir, call.clone(), "cross_file_copy", false);
     assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "other\n");
 
     fs::hard_link(dir.join(FILE), dir.join("hardlink")).unwrap();
     call["destination"]["path"] = json!("hardlink");
-    refused(&dir, call, "hardlink_alias", None);
+    refused(&dir, call, "hardlink_alias", false);
 }
 
 #[test]
@@ -500,7 +493,12 @@ fn symlink_spellings_commit_to_the_same_target() {
 fn empty_bom_only_and_read_only_files() {
     for text in ["", "\u{feff}"] {
         let dir = fixture(text);
-        let message = refused(&dir, inspect_call(1, 1, "", ""), "invalid_range", None);
+        let message = refused(
+            &dir,
+            inspect_call(1, 1, "", ""),
+            "range_out_of_bounds",
+            false,
+        );
         assert!(message.contains("0 lines"));
         let map = LineMap::new(text);
         let destination = Destination {
@@ -512,8 +510,8 @@ fn empty_bom_only_and_read_only_files() {
         refused(
             &dir,
             mutation("delete", 1, 1, "rf1.1.00000000000000000000000000000000"),
-            "range_no_match",
-            Some(false),
+            "range_out_of_bounds",
+            false,
         );
     }
     let dir = fixture("read only");
@@ -555,4 +553,25 @@ fn replace_and_delete_follow_ending_rules_and_report_only_surviving_lines() {
     assert!(outcome.result.unwrap().applied.is_some());
     assert!(outcome.details.result.is_none());
     assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap(), "\u{feff}");
+}
+
+#[test]
+fn commit_recheck_records_a_changed_target_without_a_write() {
+    let dir = fixture("original\n");
+    let proof = token(&dir, 1, 1, "original", "original");
+    let EditArguments::Range(edit) = decode(&mutation("delete", 1, 1, &proof)).unwrap() else {
+        panic!("expected a range edit");
+    };
+    let outcome = edit.apply_with(Some(dir.path()), || {
+        fs::write(dir.join(FILE), b"outside change\n").unwrap();
+    });
+    assert!(outcome
+        .result
+        .unwrap_err()
+        .contains("changed during the edit"));
+    let details = json!(outcome.details);
+    assert_eq!(details["failure"], "changed_during_edit");
+    assert_eq!(details["correction_offered"], false);
+    assert!(details.get("role").is_none());
+    assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"outside change\n");
 }

@@ -260,11 +260,18 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
         let tmp = TempDir::new("edit-custody");
         let path = tmp.0.join("fixture.txt");
         std::fs::write(&path, "original").unwrap();
+        let mut inspect = native_call(
+            2,
+            "range-inspect",
+            r#"{"op":"inspect","source":{"path":"fixture.txt","start":1,"end":1,"first":"changed","last":"changed"}}"#,
+        );
+        inspect["function"]["name"] = "edit".into();
         let stub = start_stub(vec![
             tool_reply(
                 &[
                     native_call(0, "shell", r#"{"command":"worker"}"#),
                     edit_call(1, "edit", "fixture.txt", "original", "changed"),
+                    inspect,
                 ],
                 "",
                 (0, 0),
@@ -283,7 +290,8 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
                 result
             })
         };
-        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(executor));
+        let logger = make_logger(&tmp);
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), Some(logger.clone()), Some(executor));
         session.enable_embedded_cli_edits();
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let outcomes = wait_turn_end(&mut session);
@@ -309,6 +317,20 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
             assert_eq!(results[1].status, ToolStatus::Refused);
             assert_eq!(results[1].error, Some(ToolResultError::Custody));
             assert!(results[1].bounded_text.contains("custody or cleanup is unresolved"));
+        }
+        let rows = events(&logger);
+        let range = events_of(&rows, "native_result").into_iter()
+            .find(|row| row["provider_call_id"] == "range-inspect").unwrap();
+        assert_eq!(range["range_edit"]["op"], "inspect");
+        assert_eq!(range["range_edit"]["source_start"], 1);
+        assert_eq!(range["range_edit"]["correction_offered"], false);
+        if released {
+            assert_eq!(range["status"], "succeeded");
+            assert!(range["range_edit"].get("failure").is_none());
+        } else {
+            assert_eq!(range["status"], "refused");
+            assert_eq!(range["range_edit"]["failure"], "custody");
+            assert!(range["range_edit"].get("result").is_none());
         }
         assert_eq!(session.abandon_custody().is_none(), released);
     }

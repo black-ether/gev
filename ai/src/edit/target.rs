@@ -15,6 +15,20 @@ pub(super) struct Snapshot {
     original: File,
 }
 
+#[derive(Debug)]
+pub(super) enum CommitError {
+    Io(String),
+    Changed(String),
+}
+
+impl From<CommitError> for String {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::Io(message) | CommitError::Changed(message) => message,
+        }
+    }
+}
+
 impl Snapshot {
     pub(super) fn read(path: &str, base: Option<&Path>) -> Result<Self, String> {
         Self::read_with_access(path, base, true)
@@ -100,14 +114,14 @@ impl Snapshot {
         alias: Option<&Path>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         before_recheck: impl FnOnce(),
-    ) -> Result<(PathBuf, Vec<u8>), String> {
+    ) -> Result<(PathBuf, Vec<u8>), CommitError> {
         let parent = self.path.parent().expect("a regular file has a parent");
         let (stage, mut file) =
-            Stage::create(parent).map_err(|error| self.io_refusal("create staging file", error))?;
+            Stage::create(parent).map_err(|error| self.commit_io("create staging file", error))?;
         write(&mut file, bytes)
             .and_then(|()| file.set_permissions(self.permissions.clone()))
             .and_then(|()| file.flush())
-            .map_err(|error| self.io_refusal("write staging file", error))?;
+            .map_err(|error| self.commit_io("write staging file", error))?;
         drop(file);
 
         before_recheck();
@@ -128,12 +142,12 @@ impl Snapshot {
         stage.replace(&path).map_err(|error| {
             #[cfg(windows)]
             let error = classify_replace_error(&path, error);
-            io_refusal(&requested, "replace target", error)
+            CommitError::Io(io_refusal(&requested, "replace target", error))
         })?;
         Ok((path, bytes))
     }
 
-    fn recheck(&self) -> Result<(), String> {
+    fn recheck(&self) -> Result<(), CommitError> {
         let mut file = self.open_same_target(&self.requested)?;
         let mut buffer = [0; 16 * 1024];
         for expected in self.bytes.chunks(buffer.len()) {
@@ -144,12 +158,12 @@ impl Snapshot {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     return Err(self.stale());
                 }
-                Err(error) => return Err(self.io_refusal("recheck target bytes", error)),
+                Err(error) => return Err(self.commit_io("recheck target bytes", error)),
             }
         }
         if file
             .read(&mut buffer[..1])
-            .map_err(|error| self.io_refusal("recheck target length", error))?
+            .map_err(|error| self.commit_io("recheck target length", error))?
             != 0
         {
             return Err(self.stale());
@@ -160,7 +174,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn open_same_target(&self, requested: &Path) -> Result<File, String> {
+    fn open_same_target(&self, requested: &Path) -> Result<File, CommitError> {
         let path = fs::canonicalize(requested)
             .map_err(|error| self.recheck_error("resolve target again", error))?;
         if path != self.path {
@@ -181,7 +195,7 @@ impl Snapshot {
         Ok(file)
     }
 
-    fn recheck_error(&self, action: &str, error: io::Error) -> String {
+    fn recheck_error(&self, action: &str, error: io::Error) -> CommitError {
         #[cfg(unix)]
         if error.raw_os_error() == Some(libc::ELOOP) {
             return self.stale();
@@ -191,19 +205,19 @@ impl Snapshot {
             | io::ErrorKind::NotADirectory
             | io::ErrorKind::IsADirectory
             | io::ErrorKind::InvalidInput => self.stale(),
-            _ => self.io_refusal(action, error),
+            _ => self.commit_io(action, error),
         }
     }
 
-    fn stale(&self) -> String {
-        file_refusal(
+    fn stale(&self) -> CommitError {
+        CommitError::Changed(file_refusal(
             &self.requested,
             "The target changed during the edit. Reread the relevant part before retrying.",
-        )
+        ))
     }
 
-    fn io_refusal(&self, action: &str, error: io::Error) -> String {
-        io_refusal(&self.requested, action, error)
+    fn commit_io(&self, action: &str, error: io::Error) -> CommitError {
+        CommitError::Io(io_refusal(&self.requested, action, error))
     }
 }
 
