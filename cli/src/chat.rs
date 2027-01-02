@@ -135,6 +135,7 @@ pub(crate) fn run_shell_loop(
     initial: Option<ChatTurn>,
     raw: bool,
     quiet: bool,
+    recording_extra: Option<serde_json::Value>,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -159,6 +160,7 @@ pub(crate) fn run_shell_loop(
         scope,
         schedule,
         quiet,
+        recording_extra,
     ) {
         Ok(chat) => chat,
         Err(error) => {
@@ -168,7 +170,22 @@ pub(crate) fn run_shell_loop(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (session, cfg, store, system_prompt, setting, shell, scope, schedule, announce, initial, quiet, latch, read);
+        let _ = (
+            session,
+            cfg,
+            store,
+            system_prompt,
+            setting,
+            shell,
+            scope,
+            schedule,
+            announce,
+            initial,
+            quiet,
+            recording_extra,
+            latch,
+            read,
+        );
         eprintln!("gev: shell execution is unavailable on this platform");
         return 1;
     }
@@ -237,6 +254,15 @@ pub(crate) fn run_pro_with_reader(
 ) -> i32 {
     use crate::prepare::shell_scope::{self, ShellPreparation};
     let cfg = prepared.config.clone();
+    let agents = crate::agents_md::load(cfg.agents_md);
+    let system_prompt = crate::agents_md::system_prompt(CLI_SYSTEM_PROMPT, &agents);
+    if !quiet {
+        if let Some(line) = agents.announce_line() {
+            eprintln!("{line}");
+        }
+    }
+    let recording_extra = (!agents.files.is_empty())
+        .then(|| serde_json::json!({ "agents_md": agents.recording_json() }));
     let setting = Setting::resolve(
         &cfg,
         HostPromptKind::Cli,
@@ -265,7 +291,7 @@ pub(crate) fn run_pro_with_reader(
         None,
         cfg,
         prepared.store,
-        CLI_SYSTEM_PROMPT,
+        &system_prompt,
         setting,
         shell,
         scope,
@@ -274,6 +300,7 @@ pub(crate) fn run_pro_with_reader(
         initial,
         raw,
         quiet,
+        recording_extra,
         latch,
         &mut read,
     )

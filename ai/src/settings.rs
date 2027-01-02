@@ -14,8 +14,8 @@ use std::time::SystemTime;
 use crate::client::{
     self, AiProviders, AuthMethod, ContextManagement, ContextPolicy,
     EditDiff, IntelligentToolResultTrim, ModelInfo, SegmentRetention,
-    DEFAULT_CHECKPOINT_ACTIVATION_PERCENT, DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
-    DEFAULT_EDIT_DIFF,
+    DEFAULT_AGENTS_MD, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+    DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_EDIT_DIFF,
     DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS, DEFAULT_COLLAPSE_TARGET_PERCENT,
     DEFAULT_COLLAPSE_TRIGGER_PERCENT, DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -172,6 +172,14 @@ static REGISTRY: &[SettingDef] = &[
         kind: Kind::LongText,
         scope: Scope::Profile,
         description: "Extra system-prompt layer for this profile",
+    },
+    SettingDef {
+        key: "agents_md",
+        label: "AGENTS.md instructions",
+        group: Group::Model,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Load AGENTS.md project instructions in pro sessions",
     },
     // Shell
     SettingDef {
@@ -736,6 +744,9 @@ impl SettingDef {
             "quiet" => SettingValue::Pick(
                 if DEFAULT_QUIET { "on" } else { "off" }.to_string(),
             ),
+            "agents_md" => SettingValue::Pick(
+                if DEFAULT_AGENTS_MD { "on" } else { "off" }.to_string(),
+            ),
             "sfx" => SettingValue::Pick("off".to_string()),
             "context_management" => SettingValue::Pick(
                 DEFAULT_CONTEXT_MANAGEMENT.as_str().to_string(),
@@ -1026,6 +1037,7 @@ impl SettingDef {
             "temperature" => "0.7".to_string(),
             "markdown" => format!("\"{}\"", if DEFAULT_MARKDOWN { "on" } else { "off" }),
             "quiet" => format!("\"{}\"", if DEFAULT_QUIET { "on" } else { "off" }),
+            "agents_md" => format!("\"{}\"", if DEFAULT_AGENTS_MD { "on" } else { "off" }),
             "context_window" => "128000".to_string(),
             "checkpoint_activation_percent" => {
                 DEFAULT_CHECKPOINT_ACTIVATION_PERCENT.to_string()
@@ -1510,6 +1522,7 @@ impl SettingsStore {
             "recording" => on_off_option_state(def, profile.recording),
             "markdown" => on_off_option_state(def, profile.markdown),
             "quiet" => on_off_option_state(def, profile.quiet),
+            "agents_md" => on_off_option_state(def, profile.agents_md),
             "temperature" => match profile.temperature {
                 Some(value) => (
                     SettingValue::Text(canonical_float(value)),
@@ -2300,6 +2313,7 @@ fn profile_changes_for_set(
         "recording" => changes.recording = Some(Some(parse_on_off(&text()?, "recording")?)),
         "markdown" => changes.markdown = Some(Some(parse_on_off(&text()?, "markdown")?)),
         "quiet" => changes.quiet = Some(Some(parse_on_off(&text()?, "quiet")?)),
+        "agents_md" => changes.agents_md = Some(Some(parse_on_off(&text()?, "agents_md")?)),
         "temperature" => {
             let n = value
                 .as_float()
@@ -2389,6 +2403,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "recording" => changes.recording = Some(None),
         "markdown" => changes.markdown = Some(None),
         "quiet" => changes.quiet = Some(None),
+        "agents_md" => changes.agents_md = Some(None),
         "temperature" => changes.temperature = Some(None),
         "context_management" => changes.context_management = Some(None),
         "checkpoint_activation_percent" => {
@@ -2459,6 +2474,7 @@ mod tests {
             "provider",
             "model",
             "system_prompt_extra",
+            "agents_md",
             "max_inline_output_bytes",
             "max_inline_output_lines",
             "max_parallel_shell_calls",

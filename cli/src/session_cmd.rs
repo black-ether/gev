@@ -336,9 +336,21 @@ fn session_resume(args: &[String]) -> i32 {
     let schedule_enabled = parsed.selection.shell != Some(false) && prepared.config.schedule_tool;
     let schedule = schedule_enabled
         .then(|| crate::daemon::schedule_submitter(&ai_path, &prepared.config, scope.as_ref()));
-    install_session_context(&mut session, &prepared);
+    let agents = crate::agents_md::load(prepared.config.agents_md);
+    let system_prompt = crate::agents_md::system_prompt(CLI_SYSTEM_PROMPT, &agents);
+    install_session_context(&mut session, &prepared, &system_prompt);
     let logger = crate::recording::attach_existing(&mut session, &entry.dir);
+    if let Some(logger) = &logger {
+        if !agents.files.is_empty() {
+            logger.agents_md_loaded(agents.recording_json());
+        }
+    }
     print_resume_header(&session, &entry, &prepared);
+    if !prepared.config.quiet {
+        if let Some(line) = agents.announce_line() {
+            eprintln!("{line}");
+        }
+    }
 
     let interrupt = chat::LoopInterrupt::install();
     let latch = interrupt.latch();
@@ -347,7 +359,7 @@ fn session_resume(args: &[String]) -> i32 {
         Some(session),
         prepared.config.clone(),
         prepared.store.clone(),
-        CLI_SYSTEM_PROMPT,
+        &system_prompt,
         Setting::Off,
         shell,
         scope,
@@ -356,6 +368,7 @@ fn session_resume(args: &[String]) -> i32 {
         None,
         false,
         false,
+        None,
         latch,
         read,
     );
@@ -371,9 +384,9 @@ fn apply_resumed_shell_rules(session: &Session, prepared: &mut PreparedAsk) {
     }
 }
 
-fn install_session_context(session: &mut Session, prepared: &PreparedAsk) {
+fn install_session_context(session: &mut Session, prepared: &PreparedAsk, system_prompt: &str) {
     session.set_config(prepared.config.clone());
-    session.set_host_prompt(CLI_SYSTEM_PROMPT.to_string(), HostPromptKind::Cli);
+    session.set_host_prompt(system_prompt.to_string(), HostPromptKind::Cli);
     if let Some(store) = prepared.store.clone() {
         session.attach_store(store);
     }

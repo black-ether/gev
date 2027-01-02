@@ -791,6 +791,16 @@ impl Producer {
         self.submit("session_resumed", Lifecycle, Action::Resumed, None, |_, _| Ok(()));
     }
 
+    pub(super) fn agents_md_loaded(&self, fields: &Value) {
+        self.submit(
+            "agents_md_loaded",
+            Lifecycle,
+            Action::Activity,
+            None,
+            |e, _| e.members(fields, 0),
+        );
+    }
+
     pub(super) fn answer(&self, end: &BorrowedEnd, native: Option<&NativeResponseRecord>) -> bool {
         let t = end.turn_id;
         let r = end.request_id;

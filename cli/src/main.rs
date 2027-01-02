@@ -127,6 +127,7 @@
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 3 unconfirmed shell shutdown, 130 interrupted.
 
+mod agents_md;
 mod ask;
 mod chat;
 mod clipboard;

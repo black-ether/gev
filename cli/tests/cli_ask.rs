@@ -3251,3 +3251,317 @@ fn shell_timeout_setting_kills_long_command_and_names_timeout() {
         bodies[1]
     );
 }
+
+// ---- AGENTS.md injection in pro sessions and session resume ---------------
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn system_message(body: &str) -> String {
+    let request: serde_json::Value = serde_json::from_str(body).unwrap();
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn slash(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn pro_injects_agents_md_in_order_announces_and_records_paths_and_sizes() {
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
+    let home = agent_home("agents-pro", &stub);
+    let work = home.root.join("work");
+    let sub = work.join("sub");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let root_file = work.join("AGENTS.md");
+    let leaf_file = sub.join("AGENTS.md");
+    std::fs::write(&root_file, "root instructions").unwrap();
+    std::fs::write(&leaf_file, "leaf instructions").unwrap();
+    let logs = home.root.join("agents-pro-logs");
+    let output = shell_command(
+        &home,
+        &["pro", "--no-shell", "question"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .current_dir(&sub)
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("gev: loaded AGENTS.md (2 files, "),
+        "announce line names count and size: {err}"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let system = system_message(&bodies[0]);
+    let root_at = system.find("<agents_md path=\"").expect("delimited block");
+    let leaf_at = system
+        .rfind("<agents_md path=\"")
+        .expect("second delimited block");
+    assert!(root_at < leaf_at);
+    assert!(system.contains("root instructions"));
+    assert!(system.contains("leaf instructions"));
+    assert!(system.find("root instructions").unwrap() < system.find("leaf instructions").unwrap());
+    let system = system.replace('\\', "/");
+    assert!(system.contains(&format!("<agents_md path=\"{}/AGENTS.md\">", slash(&work))));
+    assert!(system.contains(&format!("<agents_md path=\"{}/AGENTS.md\">", slash(&sub))));
+
+    // The session_start record holds the loaded paths and byte sizes.
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1, "one recorded session");
+    let events = std::fs::read_to_string(dirs[0].join("events.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let start = rows
+        .iter()
+        .find(|row| row["kind"] == "session_start")
+        .expect("session_start recorded");
+    let recorded = start["agents_md"]["files"].as_array().unwrap();
+    assert_eq!(recorded.len(), 2, "{start}");
+    assert!(recorded.iter().any(|file| slash(std::path::Path::new(
+        file["path"].as_str().unwrap()
+    )) == slash(&root_file)
+        && file["bytes"] == "root instructions".len()));
+    assert!(recorded.iter().any(|file| slash(std::path::Path::new(
+        file["path"].as_str().unwrap()
+    )) == slash(&leaf_file)
+        && file["bytes"] == "leaf instructions".len()));
+    assert!(
+        !events.contains("root instructions") && !events.contains("leaf instructions"),
+        "the record carries paths and sizes, not the content: {events}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn one_shot_ask_never_loads_agents_md_even_inside_a_repo() {
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
+    let home = agent_home("agents-one-shot", &stub);
+    let work = home.root.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "one-shot instructions").unwrap();
+    let output = shell_command(&home, &["--no-shell", "--no-log", "question"], &[])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("loaded AGENTS.md"),
+        "one-shot ask announces nothing: {}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let system = system_message(&bodies[0]);
+    assert!(!system.contains("<agents_md"), "{system}");
+    assert!(!system.contains("one-shot instructions"), "{system}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn agents_md_profile_off_loads_nothing_in_pro() {
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
+    let home = agent_home("agents-profile-off", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("off.toml"),
+        "provider = \"C2 Fixture\"\nagents_md = \"off\"\n[capabilities]\nshell = false\n",
+    )
+    .unwrap();
+    let work = home.root.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "disabled instructions").unwrap();
+    let output = shell_command(
+        &home,
+        &["pro", "--profile", "off", "--no-log", "question"],
+        &[],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("loaded AGENTS.md"),
+        "profile off announces nothing: {}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let system = system_message(&bodies[0]);
+    assert!(!system.contains("<agents_md"), "{system}");
+    assert!(!system.contains("disabled instructions"), "{system}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_reloads_changed_agents_md_announces_and_records_the_reload() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let stub = shell_stub(vec![sse_reply("seed answer"), sse_reply("resume answer")]);
+    let home = agent_home("agents-resume", &stub);
+    let work = home.root.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let agents = work.join("AGENTS.md");
+    std::fs::write(&agents, "version one").unwrap();
+    let logs = home.root.join("agents-resume-logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = home.run_with_env(&["--log", "--no-shell", "seed question"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("loaded AGENTS.md"),
+        "one-shot seed ask loads nothing: {}",
+        stderr(&output)
+    );
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let dir = dirs[0].clone();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let id = state["session_id"].as_str().unwrap().to_string();
+    let prefix = dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_suffix(&format!("-{id}"))
+        .unwrap()
+        .to_string();
+
+    std::fs::write(&agents, "version two").unwrap();
+    let mut child = home
+        .command(&["session", "resume", &prefix, "--no-shell"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"follow-up question\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("gev: loaded AGENTS.md (1 file, "),
+        "resume announces the reloaded file: {err}"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(!system_message(&bodies[0]).contains("version one"));
+    let resumed_system = system_message(&bodies[1]);
+    assert!(resumed_system.contains("version two"), "{resumed_system}");
+    assert!(!resumed_system.contains("version one"), "{resumed_system}");
+    assert!(
+        resumed_system.contains("<agents_md path=\""),
+        "{resumed_system}"
+    );
+
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let start = rows
+        .iter()
+        .find(|row| row["kind"] == "session_start")
+        .unwrap();
+    assert!(
+        start.get("agents_md").is_none(),
+        "one-shot seed recorded none"
+    );
+    let reloaded = rows
+        .iter()
+        .find(|row| row["kind"] == "agents_md_loaded")
+        .expect("resume records the reloaded AGENTS.md");
+    let files = reloaded["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{reloaded}");
+    assert_eq!(files[0]["bytes"], "version two".len());
+    assert!(
+        slash(std::path::Path::new(files[0]["path"].as_str().unwrap()))
+            .ends_with("/work/AGENTS.md")
+    );
+    assert!(
+        !events.contains("version two"),
+        "content is not recorded in events"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn unreadable_agents_md_is_skipped_and_pro_start_succeeds() {
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
+    let home = agent_home("agents-unreadable", &stub);
+    let work = home.root.join("work");
+    let sub = work.join("sub");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "valid root").unwrap();
+    std::fs::write(sub.join("AGENTS.md"), [0xff, 0xfe, 0x00]).unwrap();
+    let output = shell_command(&home, &["pro", "--no-shell", "--no-log", "question"], &[])
+        .current_dir(&sub)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("gev: loaded AGENTS.md (1 file, "),
+        "only the readable file is announced: {err}"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let system = system_message(&bodies[0]);
+    assert!(system.contains("valid root"), "{system}");
+    assert_eq!(system.matches("<agents_md path=").count(), 1, "{system}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn quiet_mode_suppresses_the_agents_md_announce_but_keeps_injection() {
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
+    let home = agent_home("agents-quiet", &stub);
+    let work = home.root.join("work");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "quiet instructions").unwrap();
+    let output = shell_command(
+        &home,
+        &["pro", "--quiet", "--no-shell", "--no-log", "question"],
+        &[],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        !err.contains("loaded AGENTS.md"),
+        "quiet suppresses the announce: {err}"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let system = system_message(&bodies[0]);
+    assert!(system.contains("quiet instructions"), "{system}");
+    assert_eq!(stub.dropped(), 0);
+}

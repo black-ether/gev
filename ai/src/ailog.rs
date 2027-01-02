@@ -1221,6 +1221,25 @@ impl AiLogger {
         );
     }
 
+    /// Record which AGENTS.md project-instruction files were loaded into
+    /// the session's system prompt: their paths and byte sizes only, never
+    /// their content (the recorded request payload already carries the
+    /// prompt text). Additive lifecycle event, used when a resumed session
+    /// reloads the current files.
+    pub fn agents_md_loaded(&self, fields: serde_json::Value) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.agents_md_loaded(&fields);
+            return;
+        }
+        let mut inner = self.synchronous().lock().unwrap();
+        Self::write_event(
+            &mut inner,
+            &self.session_id,
+            "agents_md_loaded",
+            fields,
+        );
+    }
+
     pub fn session_start(&self, fields: serde_json::Value) {
         if self.is_embedded() {
             return; // Already admitted by bootstrap.

@@ -53,6 +53,7 @@ use crate::client::{
     EditDiff, IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
     DEFAULT_EDIT_DIFF,
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
+    DEFAULT_AGENTS_MD,
     DEFAULT_REASONING_KEEP, DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
     DEFAULT_TURN_SUMMARY,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
@@ -60,8 +61,8 @@ use crate::client::{
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
     DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
-    DEFAULT_MARKDOWN, DEFAULT_QUIET, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
-    DEFAULT_TURN_TIMEOUT_S, HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+    DEFAULT_MARKDOWN, DEFAULT_QUIET, DEFAULT_RECORDING,
+    DEFAULT_SHELL_TIMEOUT_SECONDS, DEFAULT_TURN_TIMEOUT_S, HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_SHELL_TIMEOUT_SECONDS, MIN_SHELL_TIMEOUT_SECONDS,
 };
 use crate::persist::{self, TransactOpts};
@@ -169,6 +170,8 @@ pub struct Profile {
     pub markdown: Option<bool>,
     /// Quiet output default; omitted means off.
     pub quiet: Option<bool>,
+    /// Load AGENTS.md project instructions in pro sessions; omitted means on.
+    pub agents_md: Option<bool>,
     /// Exact environment variable names restored by the shell secret-name
     /// filter (for example `GITHUB_TOKEN`). Empty by default; only this
     /// user-owned profile file can set it. Provider credential names remain
@@ -749,6 +752,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     };
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
+    let agents_md = on_off_field("agents_md")?;
     let temperature = match table.get("temperature") {
         None => None,
         Some(value) => {
@@ -947,6 +951,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         temperature,
         markdown,
         quiet,
+        agents_md,
         textual_tool_calls,
         context_management,
         intelligent_tool_result_trim,
@@ -1553,6 +1558,16 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             }
         ));
     }
+    if explicit || profile.agents_md.is_some() {
+        text.push_str(&format!(
+            "agents_md = \"{}\"\n",
+            if profile.agents_md.unwrap_or(DEFAULT_AGENTS_MD) {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
     if explicit || profile.textual_tool_calls.is_some() {
         text.push_str(&format!(
             "textual_tool_calls = {}\n",
@@ -1805,6 +1820,8 @@ pub struct ProfileChanges {
     pub markdown: Option<Option<bool>>,
     /// `Some(Some(b))` sets quiet default on/off; `Some(None)` clears to off.
     pub quiet: Option<Option<bool>>,
+    /// `Some(Some(b))` sets AGENTS.md loading on/off; `Some(None)` clears to on.
+    pub agents_md: Option<Option<bool>>,
     /// `Some(Some(true))` sets `textual_tool_calls = "execute"`;
     /// `Some(None)` clears it back to off.
     pub textual_tool_calls: Option<Option<bool>>,
@@ -2058,6 +2075,7 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         ("recording", &changes.recording),
         ("markdown", &changes.markdown),
         ("quiet", &changes.quiet),
+        ("agents_md", &changes.agents_md),
     ] {
         if let Some(value) = change {
             set_scalar_span(
@@ -3438,6 +3456,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.temperature = profile.temperature;
     cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
     cfg.quiet = profile.quiet.unwrap_or(DEFAULT_QUIET);
+    cfg.agents_md = profile.agents_md.unwrap_or(DEFAULT_AGENTS_MD);
     cfg.textual_tool_calls_execute = profile.textual_tool_calls.unwrap_or(false);
     cfg.context_management = profile
         .context_management

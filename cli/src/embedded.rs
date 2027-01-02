@@ -719,6 +719,7 @@ impl ShellChat {
         scope: Option<ExecScope>,
         schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
         quiet: bool,
+        recording_extra: Option<serde_json::Value>,
     ) -> Result<Self, String> {
         let provider = config.provider_name.clone();
         let model = config.model.clone();
@@ -733,6 +734,9 @@ impl ShellChat {
         let mut owner = EmbeddedOwner::bind_session_with_shell(
             session, config, store, prompt, logging, shell,
         )?;
+        if let Some(extra) = recording_extra {
+            owner.driver.set_recording_extra(extra);
+        }
         owner.driver.enable_embedded_cli_edits();
         owner.report = true;
         owner.quiet = quiet;

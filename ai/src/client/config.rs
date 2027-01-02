@@ -494,6 +494,8 @@ pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 86_400;
 pub const DEFAULT_RECORDING: bool = true;
 pub const DEFAULT_MARKDOWN: bool = true;
 pub const DEFAULT_QUIET: bool = false;
+/// Load AGENTS.md project instructions into pro sessions by default.
+pub const DEFAULT_AGENTS_MD: bool = true;
 
 /// Retention policy for segment files, parsed from the global
 /// `segment_retention` setting in `ai.toml`.
@@ -650,6 +652,9 @@ pub struct AiConfig {
     pub markdown: bool,
     /// Profile quiet output default (`quiet = "on"|"off"`, default off).
     pub quiet: bool,
+    /// Load AGENTS.md project instructions into pro sessions
+    /// (`agents_md = "on"|"off"`, default on).
+    pub agents_md: bool,
     /// The ai.toml location this configuration was resolved from, when a
     /// host supplied it. Lazy context-window detection uses it to cache a
     /// detected window under the same locked transaction as `config set`.
@@ -761,6 +766,7 @@ impl Default for AiConfig {
             edit_diff: DEFAULT_EDIT_DIFF,
             markdown: DEFAULT_MARKDOWN,
             quiet: DEFAULT_QUIET,
+            agents_md: DEFAULT_AGENTS_MD,
             config_path: None,
             max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
@@ -1730,6 +1736,7 @@ pub fn config_for(
         edit_diff: DEFAULT_EDIT_DIFF,
         markdown: DEFAULT_MARKDOWN,
         quiet: DEFAULT_QUIET,
+        agents_md: DEFAULT_AGENTS_MD,
         config_path: None,
         max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,

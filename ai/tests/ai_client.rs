@@ -163,6 +163,7 @@ fn cfg(base_url: &str) -> AiConfig {
         edit_diff: Default::default(),
         markdown: true,
         quiet: false,
+        agents_md: true,
         config_path: None,
         max_inline_output_bytes: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
