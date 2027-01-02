@@ -12,14 +12,15 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::command_render::{render_running, render_running_full, render_settled};
 use gev_ai::client::{EditDiff, Usage};
 use gev_ai::display::reasoning_paragraphs;
-use unicode_width::UnicodeWidthChar;
 use gev_ai::exec::ExecutionId;
 use gev_ai::session::{
     DirectEditDiff, FileChange, FileChangeClassification, FileChangeSource, Outcome, Session,
     TurnSummary, UsageSums,
 };
+use unicode_width::UnicodeWidthChar;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -36,7 +37,7 @@ const SUMMARY_FILE_LIMIT: usize = 10;
 const EDIT_DIFF_LINE_LIMIT: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Style {
+pub(crate) enum Style {
     Ansi,
     Plain,
 }
@@ -579,6 +580,7 @@ impl TurnDisplay {
 
 pub(crate) struct PlainDisplay {
     display: TurnDisplay,
+    executions: Vec<(ExecutionId, String)>,
 }
 
 fn checkpoint_line(first_round: u64, last_round: u64, text: Option<&str>) -> String {
@@ -610,6 +612,7 @@ impl PlainDisplay {
     pub(crate) fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
         Self {
             display: TurnDisplay::new(provider, model, context_window),
+            executions: Vec::new(),
         }
     }
 
@@ -646,9 +649,38 @@ impl PlainDisplay {
             Outcome::ToolResultTrim {
                 call_id, summary, ..
             } => vec![tool_result_trim_line(call_id, summary)],
+            Outcome::ExecutionStarted {
+                execution_id,
+                command,
+            } => {
+                self.executions.push((*execution_id, command.clone()));
+                Vec::new()
+            }
+            Outcome::ExecutionCompleted {
+                execution_id,
+                result,
+            } => {
+                let Some(index) = self
+                    .executions
+                    .iter()
+                    .position(|(id, _)| id == execution_id)
+                else {
+                    return Vec::new();
+                };
+                let (_, command) = self.executions.remove(index);
+                let ok = result.outcome == "exited" && result.exit_code == Some(0);
+                render_settled(
+                    &command,
+                    terminal_width(),
+                    Style::Plain,
+                    ok,
+                    result.duration_ms,
+                )
+            }
             Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
             Outcome::TurnEnded => {
                 self.display.files = TurnFiles::default();
+                self.executions.clear();
                 Vec::new()
             }
             _ => Vec::new(),
@@ -835,10 +867,11 @@ impl LiveRenderer {
 
     fn commit_executions(&mut self, now: Instant) {
         if !self.executions.is_empty() {
+            let width = resolve_width(query_terminal_width());
             let lines: Vec<String> = self
                 .executions
                 .iter()
-                .map(|execution| execution_line(execution, now))
+                .flat_map(|execution| execution_lines(execution, now, width, Style::Ansi))
                 .collect();
             self.committed.extend(lines);
             self.executions.clear();
@@ -1013,7 +1046,7 @@ impl LiveRenderer {
             dynamic.push(clip_dynamic(&prefix, RESET, width));
         } else {
             for execution in &self.executions {
-                dynamic.push(dynamic_execution_line(execution, now, width));
+                dynamic.extend(dynamic_execution_lines(execution, now, width, Style::Ansi));
             }
         }
         Frame {
@@ -1081,34 +1114,33 @@ impl LiveRenderer {
     }
 }
 
-fn execution_parts(execution: &Execution, now: Instant) -> (String, String) {
+fn execution_lines(execution: &Execution, now: Instant, width: usize, style: Style) -> Vec<String> {
     match execution.state {
         ExecutionState::Running { started } => {
             let seconds = now.saturating_duration_since(started).as_secs_f64();
-            (
-                format!("{GRAY}$ {}", execution.command),
-                format!(" · {:.1}s{RESET}", seconds),
-            )
+            render_running_full(&execution.command, width, style, seconds)
         }
         ExecutionState::Settled { ok, duration_ms } => {
-            let (color, mark) = if ok { (GREEN, "✓") } else { (RED, "✗") };
-            let seconds = duration_ms as f64 / 1000.0;
-            (
-                format!("{color}$ {}", execution.command),
-                format!(" {mark}{RESET} · {:.1}s", seconds),
-            )
+            render_settled(&execution.command, width, style, ok, duration_ms)
         }
     }
 }
 
-fn execution_line(execution: &Execution, now: Instant) -> String {
-    let (prefix, suffix) = execution_parts(execution, now);
-    format!("{prefix}{suffix}")
-}
-
-fn dynamic_execution_line(execution: &Execution, now: Instant, width: usize) -> String {
-    let (prefix, suffix) = execution_parts(execution, now);
-    clip_dynamic(&prefix, &suffix, width)
+fn dynamic_execution_lines(
+    execution: &Execution,
+    now: Instant,
+    width: usize,
+    style: Style,
+) -> Vec<String> {
+    match execution.state {
+        ExecutionState::Running { started } => {
+            let seconds = now.saturating_duration_since(started).as_secs_f64();
+            render_running(&execution.command, width, style, seconds)
+        }
+        ExecutionState::Settled { ok, duration_ms } => {
+            render_settled(&execution.command, width, style, ok, duration_ms)
+        }
+    }
 }
 
 // ---- ANSI-aware dynamic-line width handling ------------------------------
@@ -1191,7 +1223,7 @@ fn take_visible(text: &str, max_visible: usize) -> String {
     kept
 }
 
-fn clip_dynamic(prefix: &str, suffix: &str, width: usize) -> String {
+pub(crate) fn clip_dynamic(prefix: &str, suffix: &str, width: usize) -> String {
     let width = resolve_width(Some(width));
     let prefix_width = visible_width(prefix);
     let suffix_width = visible_width(suffix);
@@ -1757,6 +1789,8 @@ mod tests {
     use super::*;
     use gev_ai::session::{AnswerDisposition, ExecResultSummary};
 
+    const HEREDOC_GRAY_FOR_TEST: &str = "\x1b[90m";
+
     fn usage(prompt: u64, completion: u64) -> Usage {
         Usage {
             prompt_tokens: Some(prompt),
@@ -1869,15 +1903,11 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(7, "cargo test --lib"), start);
         let early = renderer.frame(start + Duration::from_millis(200), None);
-        assert_eq!(
-            early.dynamic[0],
-            format!("{GRAY}$ cargo test --lib · 0.2s{RESET}")
-        );
+        assert_eq!(strip_ansi(&early.dynamic[0]), "$ cargo test --lib · 0.2s");
+        assert!(early.dynamic[0].contains("\x1b[95mcargo\x1b[0m"));
+        assert!(early.dynamic[0].contains("\x1b[96m--lib\x1b[0m"));
         let later = renderer.frame(start + Duration::from_millis(1700), None);
-        assert_eq!(
-            later.dynamic[0],
-            format!("{GRAY}$ cargo test --lib · 1.7s{RESET}")
-        );
+        assert_eq!(strip_ansi(&later.dynamic[0]), "$ cargo test --lib · 1.7s");
     }
 
     #[test]
@@ -1893,28 +1923,18 @@ mod tests {
             start + Duration::from_millis(1500),
         );
         let partial = renderer.frame(start + Duration::from_millis(2000), None);
-        assert_eq!(
-            partial.dynamic[0],
-            format!("{GRAY}$ first command · 2.0s{RESET}")
-        );
-        assert_eq!(
-            partial.dynamic[1],
-            format!("{GREEN}$ second command ✓{RESET} · 1.2s")
-        );
+        assert_eq!(strip_ansi(&partial.dynamic[0]), "$ first command · 2.0s");
+        assert_eq!(strip_ansi(&partial.dynamic[1]), "$ second command ✓ · 1.2s");
+        assert!(partial.dynamic[1].contains(&format!("{GREEN}✓{RESET}")));
 
         renderer.apply_outcome(
             &completed(1, "exited", Some(9), 500),
             start + Duration::from_millis(2100),
         );
         let done = renderer.frame(start + Duration::from_millis(5000), None);
-        assert_eq!(
-            done.dynamic[0],
-            format!("{RED}$ first command ✗{RESET} · 0.5s")
-        );
-        assert_eq!(
-            done.dynamic[1],
-            format!("{GREEN}$ second command ✓{RESET} · 1.2s")
-        );
+        assert_eq!(strip_ansi(&done.dynamic[0]), "$ first command ✗ · 0.5s");
+        assert!(done.dynamic[0].contains(&format!("{RED}✗{RESET}")));
+        assert_eq!(strip_ansi(&done.dynamic[1]), "$ second command ✓ · 1.2s");
     }
 
     #[test]
@@ -1928,10 +1948,9 @@ mod tests {
             start + Duration::from_millis(250),
         );
         let frame = renderer.frame(start + Duration::from_millis(9000), None);
-        assert_eq!(
-            frame.dynamic[0],
-            format!("{GREEN}$ slow measured ✓{RESET} · 4.2s")
-        );
+        assert_eq!(strip_ansi(&frame.dynamic[0]), "$ slow measured ✓ · 4.2s");
+        assert!(frame.dynamic[0].contains(&format!("{GREEN}✓{RESET}")));
+        assert!(frame.dynamic[0].ends_with(&format!(" · 4.2s{RESET}")));
     }
 
     #[test]
@@ -2266,10 +2285,61 @@ mod tests {
             start + Duration::from_millis(300),
         );
         let settled = renderer.frame(start + Duration::from_millis(400), Some(40));
-        let line = &settled.dynamic[0];
-        assert_eq!(visible_width(line), 40);
-        assert!(line.contains('…'));
-        assert!(line.ends_with(&format!(" ✓{RESET} · 1.2s")));
+        assert!(settled.dynamic.len() > 3, "settled keeps the full reflow");
+        assert!(settled
+            .dynamic
+            .iter()
+            .all(|line| visible_width(line) <= 40));
+        let last = settled.dynamic.last().unwrap();
+        assert!(last.ends_with(&format!(" · 1.2s{RESET}")), "{last:?}");
+        assert!(last.contains(&format!("{GREEN}✓{RESET}")), "{last:?}");
+        assert!(settled.dynamic.iter().all(|line| !line.contains('…')));
+    }
+
+    #[test]
+    fn live_renderer_reflows_heredoc_commands_as_real_lines() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        let command = "python - <<'PY'\nprint('hi')\nPY";
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, command), start);
+        let running = renderer.frame(start + Duration::from_millis(200), Some(80));
+        assert_eq!(
+            running
+                .dynamic
+                .iter()
+                .map(|line| strip_ansi(line))
+                .collect::<Vec<_>>(),
+            vec!["$ python - <<'PY'", "    print('hi')", "  PY · 0.2s"]
+        );
+        assert!(running.dynamic[1].starts_with(HEREDOC_GRAY_FOR_TEST));
+        assert!(running.dynamic.iter().all(|line| !line.contains("\\u{a}")));
+
+        renderer.apply_outcome(&completed(1, "exited", Some(0), 1200), start);
+        let settled = renderer.frame(start + Duration::from_millis(300), Some(80));
+        let stripped: Vec<String> = settled.dynamic.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(stripped[0], "$ python - <<'PY'");
+        assert_eq!(stripped[1], "    print('hi')");
+        assert_eq!(stripped[2], "  PY ✓ · 1.2s");
+        assert!(settled.dynamic.iter().all(|line| line.ends_with(RESET)));
+    }
+
+    #[test]
+    fn plain_display_renders_settled_commands_with_reflow_and_no_ansi() {
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        let command = "python - <<'PY'\nprint('hi')\nPY";
+        assert!(display.observe_outcome(&started(1, command)).is_empty());
+        let lines = display.observe_outcome(&completed(1, "exited", Some(0), 1200));
+        assert_eq!(
+            lines,
+            vec![
+                "$ python - <<'PY'",
+                "    print('hi')",
+                "  PY ✓ · 1.2s",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains('\x1b')));
+        assert!(lines.iter().all(|line| !line.contains("\\u{a}")));
     }
 
     #[test]
@@ -2296,7 +2366,10 @@ mod tests {
         assert_eq!(visible_width(line), 32);
         assert!(line.contains('…'));
         assert!(line.ends_with(&format!(" · 0.2s{RESET}")));
-        assert!(line.contains(RED));
+        // Raw escape bytes from the command are rendered as visible text,
+        // never as live terminal control.
+        assert!(!line.contains(RED));
+        assert!(line.contains("\\u{1b}"));
         assert!(line.contains(RESET));
 
         let styled = format!("{GRAY}{BOLD}ab{RESET}");
@@ -2313,10 +2386,9 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(1, &command), start);
         let frame = renderer.frame(start + Duration::from_millis(200), Some(width));
-        assert_eq!(
-            frame.dynamic[0],
-            format!("{GRAY}$ {command} · 0.2s{RESET}")
-        );
+        assert_eq!(strip_ansi(&frame.dynamic[0]), format!("$ {command} · 0.2s"));
+        assert_eq!(visible_width(&frame.dynamic[0]), width);
+        assert!(frame.dynamic[0].contains("\x1b[95m"));
         assert!(!frame.dynamic[0].contains('…'));
     }
 
@@ -2327,11 +2399,15 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(1, &"z".repeat(200)), start);
         let frame = renderer.frame(start + Duration::from_millis(200), None);
-        let line = &frame.dynamic[0];
         assert_eq!(resolve_width(None), 80);
-        assert_eq!(visible_width(line), 80);
-        assert!(line.contains('…'));
-        assert!(line.ends_with(&format!(" · 0.2s{RESET}")));
+        assert_eq!(frame.dynamic.len(), 3, "three reflowed lines stay fully visible");
+        assert!(frame
+            .dynamic
+            .iter()
+            .all(|line| visible_width(line) <= 80));
+        let last = frame.dynamic.last().unwrap();
+        assert!(last.ends_with(&format!(" · 0.2s{RESET}")));
+        assert!(frame.dynamic.iter().all(|line| !line.contains('…')));
     }
 
     #[test]
@@ -2761,7 +2837,7 @@ mod tests {
         let command = frame
             .committed
             .iter()
-            .position(|line| line.contains("$ cargo test --lib"))
+            .position(|line| strip_ansi(line).contains("$ cargo test --lib"))
             .expect("settled command line");
         assert_eq!(
             frame.committed[command + 1],
@@ -2810,7 +2886,7 @@ mod tests {
         let command = frame
             .committed
             .iter()
-            .position(|line| line.contains("$ cargo test"))
+            .position(|line| strip_ansi(line).contains("$ cargo test"))
             .expect("command line");
         let stats = frame
             .committed
