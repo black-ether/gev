@@ -1,8 +1,8 @@
 Agent: Pi
 Start time: 2026-01-02 08:21:29 +0800
-End time:
+End time: 2027-01-02 08:30:41 +0800
 
-- Outcome:
+- Outcome: Simplified intelligent tool-result trim solicitation: the trailing user note now lists short `call_N (size, lines)` aliases with prefilled per-result summary templates, maps aliases to real IDs internally while still accepting real IDs, ignores `keep=` attributes in favor of summary-only replacement, and infers the sole pending call on missing/unknown/misquoted call attributes. Existing threshold, pinning/bypass exemptions, save-before-replace to `trimmed-results/`, and switch behavior are unchanged. Implementation commit `a7c10ca`; all required Windows-native suites pass.
 
 ## Requirements checklist
 
