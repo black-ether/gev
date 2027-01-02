@@ -68,6 +68,12 @@ pub struct PersistedState {
     /// it is process-local and never persisted.
     #[serde(default)]
     pub active_ms: u64,
+    /// Session-wide round count (every provider round started, across turns
+    /// and resumes). The round-status cadence counts on it, so a resumed
+    /// session keeps the interval phase it had. Absent in state written
+    /// before this field existed.
+    #[serde(default)]
+    pub session_rounds: u64,
     pub history: Vec<PersistedMessage>,
     pub segment_tracker: PersistedSegmentTracker,
     pub trim_tracker: PersistedTrimTracker,
@@ -766,6 +772,7 @@ impl Session {
         session
             .active
             .restore(Duration::from_millis(state.active_ms));
+        session.session_round = state.session_rounds;
         session.last_answer = state.last_answer;
         session.last_turn_provider = state.last_provider;
         session.last_turn_model = state.last_model;
@@ -810,6 +817,7 @@ impl Session {
             turns: self.turn_seq,
             rounds,
             active_ms: self.active_ms(),
+            session_rounds: self.session_round,
             history,
             segment_tracker: segment_snapshot,
             trim_tracker: self.tool_trims.persisted_snapshot(),

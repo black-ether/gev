@@ -1240,6 +1240,25 @@ impl AiLogger {
         );
     }
 
+    /// Record one round-status snapshot in the session transcript: the
+    /// session-wide round, the cumulative active time and the local timestamp,
+    /// exactly as the model context and the host display carried them. The
+    /// active window replaced in the model context stays here historically.
+    pub fn round_status(&self, turn: u64, status: &crate::session::RoundStatus) {
+        let fields = serde_json::json!({
+            "turn_id": turn,
+            "round": status.round,
+            "active_ms": status.active_ms,
+            "timestamp": status.timestamp,
+        });
+        if let Storage::Embedded(p) = &self.storage {
+            p.round_status(&fields);
+            return;
+        }
+        let mut inner = self.synchronous().lock().unwrap();
+        Self::write_event(&mut inner, &self.session_id, "round_status", fields);
+    }
+
     pub fn session_start(&self, fields: serde_json::Value) {
         if self.is_embedded() {
             return; // Already admitted by bootstrap.

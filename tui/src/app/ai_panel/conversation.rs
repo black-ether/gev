@@ -428,6 +428,15 @@ impl Model {
                 self.ai.thinking_entry = None;
                 self.ai.answer_entry = None;
             }
+            ai::Outcome::RoundStatus(status) => {
+                // The harness timing snapshot sampled for this round. The
+                // transcript keeps every sample; the model context carries
+                // only the current one.
+                self.ai_collapse_thinking();
+                self.ai.entries.push(AiEntry::Notice(status.summary_line()));
+                self.ai.thinking_entry = None;
+                self.ai.answer_entry = None;
+            }
             ai::Outcome::Disconnected => {
                 // Collapse and notice, and reset the
                 // entry indices like every other

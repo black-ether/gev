@@ -1305,7 +1305,7 @@ impl Session {
         let note = Message::user(format!(
             "[system note] That JSON was printed as text, so nothing ran. Emit the same call through the {tool} tool instead of printing it, then continue your task."
         ));
-        let outbound = match self.build_outbound(&cfg, self.advertised_tools, [&note], ProjectionMode::Normal) {
+        let outbound = match self.build_round_outbound(&cfg, self.advertised_tools, [&note]) {
             Ok(outbound) => outbound,
             Err(_) => {
                 return self.native_error(
@@ -2336,7 +2336,7 @@ impl Session {
             .turn_config
             .clone()
             .expect("committed turn");
-        let outbound = match self.build_outbound(&cfg, self.advertised_tools, [], ProjectionMode::Normal) {
+        let outbound = match self.build_round_outbound(&cfg, self.advertised_tools, []) {
             Ok(outbound) => outbound,
             Err(refusal) => {
                 let reason = match refusal {

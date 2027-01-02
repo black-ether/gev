@@ -6,8 +6,10 @@ mod native;
 use native::PendingBatch;
 mod file_tracking;
 pub mod segments;
+pub mod round_status;
 pub mod state;
 pub mod tool_trims;
+pub use round_status::RoundStatus;
 pub use file_tracking::{
     DirectEditDiff, FileChange, FileChangeClassification, FileChangeKind, FileChangeSource,
 };
@@ -409,6 +411,11 @@ pub enum Outcome {
     },
     /// Statistics for a completed turn, emitted once after its final answer.
     TurnSummary(TurnSummary),
+    /// The timing snapshot due at this round boundary: one sample per due
+    /// round, carrying the session's cumulative active time and/or the
+    /// host's local wall-clock time. The same value is injected into the
+    /// model context and recorded in the transcript.
+    RoundStatus(RoundStatus),
     /// A malformed or refused request. No worker ran.
     ExecutionRefused {
         execution_id: ExecutionId,
@@ -956,6 +963,16 @@ pub struct Session {
     turn_summary_active: bool,
     /// The session's one active-time counter (see `ActiveClock`).
     active: ActiveClock,
+    /// Session-wide round count: every provider round the session has
+    /// started, across turns and resumes. The round-status cadence counts
+    /// on this number, so a configured interval keeps its rhythm across
+    /// turns, interruptions and resumes.
+    session_round: u64,
+    /// The timing snapshot sampled for the round whose request is being
+    /// built, when one was due. Replaced (or cleared) at every round
+    /// boundary: it is the only timing instruction in the model context,
+    /// and the transcript keeps the history instead.
+    round_status: Option<RoundStatus>,
 }
 
 impl Default for Session {
@@ -1082,6 +1099,8 @@ impl Session {
             turn_summary_started: None,
             turn_summary_active: false,
             active: ActiveClock::default(),
+            session_round: 0,
+            round_status: None,
         }
     }
 
@@ -1113,6 +1132,18 @@ impl Session {
             .elapsed()
             .as_millis()
             .min(u64::MAX as u128) as u64
+    }
+
+    /// The session-wide round count: every provider round the session has
+    /// started, across turns and resumes.
+    pub fn session_round(&self) -> u64 {
+        self.session_round
+    }
+
+    /// The timing snapshot sampled for the round being built, when one was
+    /// due for it. `None` on rounds where neither timing field is due.
+    pub fn round_status(&self) -> Option<&RoundStatus> {
+        self.round_status.as_ref()
     }
 
     /// The last completed turn's summary, when one exists.
@@ -1611,12 +1642,7 @@ impl Session {
             return SendOutcome::Refused(Refusal::ReplayRequiresReset);
         }
         let user = messages.into_iter().last().map(|last| Message::user(last.content));
-        let outbound = match self.build_outbound(
-            &cfg,
-            advertised,
-            user.iter(),
-            native::ProjectionMode::Normal,
-        ) {
+        let outbound = match self.build_round_outbound(&cfg, advertised, user.iter()) {
             Ok(outbound) => outbound,
             Err(refusal) => return SendOutcome::Refused(refusal),
         };
@@ -2250,7 +2276,7 @@ impl Session {
     }
 
     fn turn_system(&self, cfg: &AiConfig) -> String {
-        match &self.system_prompt {
+        let base = match &self.system_prompt {
             Some((content, kind)) => {
                 if *kind == crate::context::HostPromptKind::CliCommand {
                     content.clone()
@@ -2259,6 +2285,91 @@ impl Session {
                 }
             }
             None => system_content(cfg),
+        };
+        // This round's timing snapshot, when one is due, rides on the system
+        // layer as delimited harness metadata. It is sampled per round and
+        // replaced at the next round boundary, so the model context never
+        // accumulates obsolete timing instructions. The command-generation
+        // contract (`gev -c`) takes no extra layer at all.
+        let command_only = matches!(
+            &self.system_prompt,
+            Some((_, crate::context::HostPromptKind::CliCommand))
+        );
+        match (&self.round_status, command_only) {
+            (Some(status), false) if !status.is_empty() => {
+                format!("{base}\n\n{}", status.harness_block())
+            }
+            _ => base,
+        }
+    }
+
+    /// Sample the timing snapshot for the round about to be built, without
+    /// touching the session's round count yet: a round that never dispatches
+    /// (a refused projection) must not consume a round number or report a
+    /// status. The sample is installed so `turn_system` can carry it into this
+    /// round's request; `commit_round_status` completes the boundary.
+    fn sample_round_status(&mut self, cfg: &AiConfig) -> Option<RoundStatus> {
+        let round = self.session_round.saturating_add(1);
+        let active_due = RoundStatus::due(
+            round,
+            cfg.session_active_time,
+            cfg.session_active_time_rounds,
+        );
+        let clock_due = RoundStatus::due(
+            round,
+            cfg.wall_clock_timestamp,
+            cfg.wall_clock_timestamp_rounds,
+        );
+        if !(active_due || clock_due) {
+            self.round_status = None;
+            return None;
+        }
+        // One sample per due round, shared by every consumer: the model
+        // context (through `turn_system`), the transcript event and the
+        // host-visible outcome below all carry this one value.
+        let status = RoundStatus {
+            round,
+            active_ms: active_due.then(|| self.active_ms()),
+            timestamp: clock_due.then(round_status::local_now),
+        };
+        self.round_status = Some(status.clone());
+        Some(status)
+    }
+
+    /// Complete a round boundary: count the round and, when a snapshot was
+    /// sampled for it, record it in the transcript and hand the same value to
+    /// the host.
+    fn commit_round_status(&mut self, sample: Option<RoundStatus>) {
+        self.session_round = self.session_round.saturating_add(1);
+        let Some(status) = sample else {
+            return;
+        };
+        if let Some(log) = &self.log {
+            log.round_status(self.turn_seq, &status);
+        }
+        self.pending_outcomes.push(Outcome::RoundStatus(status));
+    }
+
+    /// Build one provider round's outbound request together with its timing
+    /// sample: the sample is installed for the build and committed only when
+    /// the projection succeeds, so one round yields exactly one snapshot and
+    /// a refused one yields none.
+    fn build_round_outbound<'a>(
+        &mut self,
+        cfg: &AiConfig,
+        advertised: native::AdvertisedTools,
+        tail: impl IntoIterator<Item = &'a Message>,
+    ) -> Result<native::Outbound, Refusal> {
+        let sample = self.sample_round_status(cfg);
+        match self.build_outbound(cfg, advertised, tail, native::ProjectionMode::Normal) {
+            Ok(outbound) => {
+                self.commit_round_status(sample);
+                Ok(outbound)
+            }
+            Err(refusal) => {
+                self.round_status = None;
+                Err(refusal)
+            }
         }
     }
 
@@ -2532,6 +2643,7 @@ impl Session {
 
     fn close_turn_cancelled(&mut self) {
         self.active.stop();
+        self.round_status = None;
         self.cancel_native_batch();
         self.tool_trims.fail_dispatch();
         self.active_turn = None;
@@ -3517,6 +3629,7 @@ impl Session {
 
     fn finish_turn(&mut self, outcomes: &mut Vec<Outcome>) {
         self.active.stop();
+        self.round_status = None;
         self.cancel = None;
         self.tool_trims.fail_dispatch();
         self.turn_config = None;

@@ -16,6 +16,7 @@ use super::command_render::{render_running, render_running_full, render_settled}
 use gev_ai::client::{EditDiff, Usage};
 use gev_ai::display::reasoning_paragraphs;
 use gev_ai::exec::ExecutionId;
+use gev_ai::session::round_status::compact_duration;
 use gev_ai::session::{
     DirectEditDiff, FileChange, FileChangeClassification, FileChangeSource, Outcome, Session,
     TurnSummary, UsageSums,
@@ -130,16 +131,6 @@ fn plural(count: u64, singular: &str, plural: &str) -> String {
 
 /// One compaction for every duration the summary prints: tenths under a
 /// minute, then minutes and hours, so a long session total stays readable.
-fn compact_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    if secs < 60 {
-        return format!("{:.1}s", ms as f64 / 1000.0);
-    }
-    if secs < 3600 {
-        return format!("{}m {}s", secs / 60, secs % 60);
-    }
-    format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-}
 
 fn paint(style: Style, body: String) -> String {
     match style {
@@ -699,6 +690,7 @@ impl PlainDisplay {
                 )
             }
             Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
+            Outcome::RoundStatus(status) => vec![status.summary_line()],
             Outcome::TurnEnded => {
                 self.display.files = TurnFiles::default();
                 self.executions.clear();
@@ -825,6 +817,10 @@ pub(crate) struct LiveRenderer {
     context_management: bool,
     collapse_trigger_percent: u64,
     pending_stats: Option<String>,
+    /// The round-status snapshot sampled for the current round, waiting for the
+    /// round header it belongs under (the batch advances the round after
+    /// applying outcomes).
+    pending_round_status: Option<gev_ai::session::RoundStatus>,
     finished: bool,
     display: TurnDisplay,
 }
@@ -848,6 +844,7 @@ impl LiveRenderer {
             context_management: true,
             collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             pending_stats: None,
+            pending_round_status: None,
             finished: false,
             display: TurnDisplay::new("", "", None),
         }
@@ -941,6 +938,12 @@ impl LiveRenderer {
             "{BOLD}TURN {} · ROUND {}{RESET}",
             self.turn, self.round
         ));
+        // The round's timing snapshot rides in the same header block, right
+        // under the round line, when one was due for it.
+        if let Some(status) = self.pending_round_status.take() {
+            self.committed
+                .push(format!("{GRAY}{}{RESET}", status.summary_line()));
+        }
         let word = THINKING_WORDS[((round.saturating_sub(1)) as usize) % THINKING_WORDS.len()];
         self.thinking = Some(Thinking { word, started: now });
     }
@@ -949,8 +952,24 @@ impl LiveRenderer {
         self.committed.push(line);
     }
 
+    /// Commit a round-status line whose round header is already in place (the
+    /// turn's first round is opened by `start_ask`, before any outcome
+    /// arrives). A snapshot held for a round that has not opened yet stays
+    /// pending until `begin_round` prints it with its header.
+    fn flush_round_status(&mut self) {
+        if let Some(status) = self.pending_round_status.take() {
+            self.committed
+                .push(format!("{GRAY}{}{RESET}", status.summary_line()));
+        }
+    }
+
     pub(crate) fn apply_outcome(&mut self, outcome: &Outcome, now: Instant) {
         match outcome {
+            Outcome::RoundStatus(status) => {
+                // Displayed with the round header; the batch opens the round
+                // after applying outcomes.
+                self.pending_round_status = Some(status.clone());
+            }
             Outcome::ReasoningDelta(text) => {
                 if self.reasoning_keep || self.reasoning_lines > 0 {
                     self.reasoning.push_str(text);
@@ -1777,6 +1796,7 @@ impl Live {
             let context_window = session.config().and_then(|cfg| cfg.context_window);
             shared.renderer.begin_round(next, context_window, now);
         }
+        shared.renderer.flush_round_status();
         shared.redraw(now);
     }
 
@@ -1808,7 +1828,7 @@ impl Drop for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gev_ai::session::{AnswerDisposition, ExecResultSummary};
+    use gev_ai::session::{AnswerDisposition, ExecResultSummary, RoundStatus};
 
     const HEREDOC_GRAY_FOR_TEST: &str = "\x1b[90m";
 
@@ -2832,6 +2852,93 @@ mod tests {
             .map(|line| strip_ansi(line))
             .collect();
         assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn round_status_renders_under_the_round_header_in_the_same_block() {
+        let status = RoundStatus {
+            round: 90,
+            active_ms: Some(1_296_000),
+            timestamp: Some("2026-12-31 09:21:24 +08:00".to_string()),
+        };
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "DeepSeek", "DeepSeek-V4.1-Flash-1214", None, start);
+        // The turn's first round is already open: the status joins its header.
+        renderer.apply_outcome(&Outcome::RoundStatus(status.clone()), start);
+        renderer.flush_round_status();
+        let frame = renderer.frame(start, None);
+        let header = frame
+            .committed
+            .iter()
+            .position(|line| strip_ansi(line) == "TURN 1 · ROUND 1")
+            .expect("round header");
+        assert_eq!(
+            frame.committed[header],
+            format!("{BOLD}TURN 1 · ROUND 1{RESET}")
+        );
+        // The status joins the same header block: the last committed line of
+        // the opened round, right after its header and provider line.
+        assert_eq!(
+            frame.committed.last().unwrap(),
+            &format!("{GRAY}Active: 21m 36s · 2026-12-31 09:21:24 +08:00{RESET}")
+        );
+        assert!(header < frame.committed.len() - 1);
+
+        // A later round opens after the outcome is applied: the header and the
+        // status line still print together, header first.
+        renderer.apply_outcome(
+            &Outcome::RoundStatus(RoundStatus {
+                round: 91,
+                active_ms: Some(1_296_000),
+                timestamp: None,
+            }),
+            start,
+        );
+        renderer.begin_round(2, None, start);
+        renderer.flush_round_status();
+        let frame = renderer.frame(start, None);
+        let header = frame
+            .committed
+            .iter()
+            .position(|line| strip_ansi(line) == "TURN 1 · ROUND 2")
+            .expect("round header");
+        assert_eq!(
+            frame.committed[header + 1],
+            format!("{GRAY}Active: 21m 36s{RESET}")
+        );
+        // One update per due round: no second line, no empty block.
+        assert_eq!(
+            frame
+                .committed
+                .iter()
+                .filter(|line| strip_ansi(line).starts_with("Active: "))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn plain_display_prints_the_round_status_line() {
+        let mut display = PlainDisplay::new("DeepSeek", "model", None);
+        let status = RoundStatus {
+            round: 90,
+            active_ms: Some(1_296_000),
+            timestamp: Some("2026-12-31 09:21:24 +08:00".to_string()),
+        };
+        assert_eq!(
+            display.observe_outcome(&Outcome::RoundStatus(status)),
+            vec!["Active: 21m 36s · 2026-12-31 09:21:24 +08:00"]
+        );
+        let clock_only = RoundStatus {
+            round: 91,
+            active_ms: None,
+            timestamp: Some("2026-12-31 09:21:25 +08:00".to_string()),
+        };
+        assert_eq!(
+            display.observe_outcome(&Outcome::RoundStatus(clock_only)),
+            vec!["2026-12-31 09:21:25 +08:00"]
+        );
     }
 
     #[test]

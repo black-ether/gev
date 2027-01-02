@@ -55,7 +55,9 @@ use crate::client::{
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
     DEFAULT_AGENTS_MD,
     DEFAULT_REASONING_KEEP, DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
+    DEFAULT_SESSION_ACTIVE_TIME, DEFAULT_SESSION_ACTIVE_TIME_ROUNDS,
     DEFAULT_TURN_SUMMARY,
+    DEFAULT_WALL_CLOCK_TIMESTAMP, DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
     DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -148,6 +150,18 @@ pub struct Profile {
     pub reasoning_keep: Option<bool>,
     /// Show the turn summary block after a turn; omitted means on.
     pub turn_summary: Option<bool>,
+    /// Report the session's cumulative active time as round-status harness
+    /// metadata; omitted means off.
+    pub session_active_time: Option<bool>,
+    /// Rounds between session active-time status updates; omitted means 1
+    /// (every round). Positive integer.
+    pub session_active_time_rounds: Option<u64>,
+    /// Report the host's local wall-clock timestamp as round-status harness
+    /// metadata; omitted means off.
+    pub wall_clock_timestamp: Option<bool>,
+    /// Rounds between wall-clock timestamp status updates; omitted means 1
+    /// (every round). Positive integer.
+    pub wall_clock_timestamp_rounds: Option<u64>,
     /// Shell-execution timeout in seconds; omitted means 300.
     /// Accepted range is 1..=86400.
     pub shell_timeout_seconds: Option<u64>,
@@ -722,6 +736,10 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     };
     let reasoning_keep = on_off_field("reasoning_keep")?;
     let turn_summary = on_off_field("turn_summary")?;
+    let session_active_time = on_off_field("session_active_time")?;
+    let session_active_time_rounds = positive_rounds("session_active_time_rounds")?;
+    let wall_clock_timestamp = on_off_field("wall_clock_timestamp")?;
+    let wall_clock_timestamp_rounds = positive_rounds("wall_clock_timestamp_rounds")?;
     let recording = on_off_field("recording")?;
     let schedule_tool = table
         .get("schedule_tool")
@@ -941,6 +959,10 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         reasoning_lines,
         reasoning_keep,
         turn_summary,
+        session_active_time,
+        session_active_time_rounds,
+        wall_clock_timestamp,
+        wall_clock_timestamp_rounds,
         shell_timeout_seconds,
         turn_timeout_s,
         shell_env_allow,
@@ -1488,6 +1510,48 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             }
         ));
     }
+    if explicit || profile.session_active_time.is_some() {
+        text.push_str(&format!(
+            "session_active_time = \"{}\"\n",
+            if profile
+                .session_active_time
+                .unwrap_or(DEFAULT_SESSION_ACTIVE_TIME)
+            {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+    if explicit || profile.session_active_time_rounds.is_some() {
+        text.push_str(&format!(
+            "session_active_time_rounds = {}\n",
+            profile
+                .session_active_time_rounds
+                .unwrap_or(DEFAULT_SESSION_ACTIVE_TIME_ROUNDS)
+        ));
+    }
+    if explicit || profile.wall_clock_timestamp.is_some() {
+        text.push_str(&format!(
+            "wall_clock_timestamp = \"{}\"\n",
+            if profile
+                .wall_clock_timestamp
+                .unwrap_or(DEFAULT_WALL_CLOCK_TIMESTAMP)
+            {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+    if explicit || profile.wall_clock_timestamp_rounds.is_some() {
+        text.push_str(&format!(
+            "wall_clock_timestamp_rounds = {}\n",
+            profile
+                .wall_clock_timestamp_rounds
+                .unwrap_or(DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS)
+        ));
+    }
     if explicit || profile.shell_timeout_seconds.is_some() {
         text.push_str(&format!(
             "shell_timeout_seconds = {}\n",
@@ -1797,6 +1861,18 @@ pub struct ProfileChanges {
     /// `Some(Some(b))` shows/hides the turn summary block;
     /// `Some(None)` clears it back to on.
     pub turn_summary: Option<Option<bool>>,
+    /// `Some(Some(b))` reports the session active time in the round status;
+    /// `Some(None)` clears it back to off.
+    pub session_active_time: Option<Option<bool>>,
+    /// `Some(Some(n))` sets the active-time interval in rounds;
+    /// `Some(None)` clears it back to 1.
+    pub session_active_time_rounds: Option<Option<u64>>,
+    /// `Some(Some(b))` reports the wall-clock timestamp in the round status;
+    /// `Some(None)` clears it back to off.
+    pub wall_clock_timestamp: Option<Option<bool>>,
+    /// `Some(Some(n))` sets the wall-clock interval in rounds;
+    /// `Some(None)` clears it back to 1.
+    pub wall_clock_timestamp_rounds: Option<Option<u64>>,
     /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
     /// `Some(None)` clears it back to 300.
     pub shell_timeout_seconds: Option<Option<u64>>,
@@ -2050,6 +2126,14 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             &changes.collapse_protect_recent_segments,
         ),
         ("reasoning_lines", &changes.reasoning_lines),
+        (
+            "session_active_time_rounds",
+            &changes.session_active_time_rounds,
+        ),
+        (
+            "wall_clock_timestamp_rounds",
+            &changes.wall_clock_timestamp_rounds,
+        ),
     ] {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
@@ -2072,6 +2156,8 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     for (key, change) in [
         ("reasoning_keep", &changes.reasoning_keep),
         ("turn_summary", &changes.turn_summary),
+        ("session_active_time", &changes.session_active_time),
+        ("wall_clock_timestamp", &changes.wall_clock_timestamp),
         ("recording", &changes.recording),
         ("markdown", &changes.markdown),
         ("quiet", &changes.quiet),
@@ -3442,6 +3528,18 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.turn_summary = profile
         .turn_summary
         .unwrap_or(DEFAULT_TURN_SUMMARY);
+    cfg.session_active_time = profile
+        .session_active_time
+        .unwrap_or(DEFAULT_SESSION_ACTIVE_TIME);
+    cfg.session_active_time_rounds = profile
+        .session_active_time_rounds
+        .unwrap_or(DEFAULT_SESSION_ACTIVE_TIME_ROUNDS);
+    cfg.wall_clock_timestamp = profile
+        .wall_clock_timestamp
+        .unwrap_or(DEFAULT_WALL_CLOCK_TIMESTAMP);
+    cfg.wall_clock_timestamp_rounds = profile
+        .wall_clock_timestamp_rounds
+        .unwrap_or(DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS);
     cfg.shell_timeout_seconds = profile
         .shell_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
@@ -5406,6 +5504,100 @@ mod nt1_step4_profile_tests {
         let template = profile_template("r");
         assert!(template.contains("# reasoning_lines = 0"), "{template}");
         assert!(parse_profile("r", &template).is_ok());
+    }
+
+    #[test]
+    fn session_timing_profile_settings_validate_resolve_render_and_edit() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        // Both timing settings are off by default, both intervals mean
+        // "every round".
+        assert!(!builtin.session_active_time);
+        assert_eq!(builtin.session_active_time_rounds, 1);
+        assert!(!builtin.wall_clock_timestamp);
+        assert_eq!(builtin.wall_clock_timestamp_rounds, 1);
+
+        let omitted = parse_profile("r", "provider = \"Alpha\"\n").unwrap();
+        assert_eq!(omitted.session_active_time, None);
+        assert_eq!(omitted.session_active_time_rounds, None);
+        assert_eq!(omitted.wall_clock_timestamp, None);
+        assert_eq!(omitted.wall_clock_timestamp_rounds, None);
+
+        let text = "provider = \"Alpha\"\nsession_active_time = \"on\"\nsession_active_time_rounds = 3\nwall_clock_timestamp = \"off\"\nwall_clock_timestamp_rounds = 7\n";
+        let profile = parse_profile("r", text).unwrap();
+        assert_eq!(profile.session_active_time, Some(true));
+        assert_eq!(profile.session_active_time_rounds, Some(3));
+        assert_eq!(profile.wall_clock_timestamp, Some(false));
+        assert_eq!(profile.wall_clock_timestamp_rounds, Some(7));
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert!(cfg.session_active_time);
+        assert_eq!(cfg.session_active_time_rounds, 3);
+        assert!(!cfg.wall_clock_timestamp);
+        assert_eq!(cfg.wall_clock_timestamp_rounds, 7);
+        let rendered = render_profile(&profile, None);
+        for expected in [
+            "session_active_time = \"on\"",
+            "session_active_time_rounds = 3",
+            "wall_clock_timestamp = \"off\"",
+            "wall_clock_timestamp_rounds = 7",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+
+        // Intervals must be positive integers.
+        for invalid in ["0", "-1", "\"3\"", "1.5", "true"] {
+            for key in ["session_active_time_rounds", "wall_clock_timestamp_rounds"] {
+                let text = format!("provider = \"Alpha\"\n{key} = {invalid}\n");
+                let err = parse_profile("r", &text).unwrap_err().to_string();
+                assert!(err.contains(key), "{text}: {err}");
+            }
+        }
+        for key in ["session_active_time", "wall_clock_timestamp"] {
+            let text = format!("provider = \"Alpha\"\n{key} = \"yes\"\n");
+            let err = parse_profile("r", &text).unwrap_err().to_string();
+            assert!(err.contains(key), "{text}: {err}");
+        }
+
+        let template = profile_template("r");
+        for expected in [
+            "# session_active_time = \"off\"",
+            "# session_active_time_rounds = 1",
+            "# wall_clock_timestamp = \"off\"",
+            "# wall_clock_timestamp_rounds = 1",
+        ] {
+            assert!(template.contains(expected), "{template}");
+        }
+        assert!(parse_profile("r", &template).is_ok());
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                session_active_time: Some(Some(true)),
+                session_active_time_rounds: Some(Some(4)),
+                wall_clock_timestamp: Some(Some(true)),
+                wall_clock_timestamp_rounds: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(parsed.session_active_time, Some(true));
+        assert_eq!(parsed.session_active_time_rounds, Some(4));
+        assert_eq!(parsed.wall_clock_timestamp, Some(true));
+        assert_eq!(parsed.wall_clock_timestamp_rounds, None);
+        // The capture round-trips both pairs at their effective defaults.
+        let capture = render_capture(&Profile::builtin_default(), None);
+        for expected in [
+            "session_active_time = \"off\"",
+            "session_active_time_rounds = 1",
+            "wall_clock_timestamp = \"off\"",
+            "wall_clock_timestamp_rounds = 1",
+        ] {
+            assert!(capture.contains(expected), "{capture}");
+        }
     }
 
     #[test]

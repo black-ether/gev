@@ -483,6 +483,18 @@ pub const DEFAULT_REASONING_KEEP: bool = false;
 /// Show the turn summary block after a turn (profile setting
 /// `turn_summary`), default on.
 pub const DEFAULT_TURN_SUMMARY: bool = true;
+/// Report the session's cumulative active time in the round status
+/// (profile setting `session_active_time`), default off.
+pub const DEFAULT_SESSION_ACTIVE_TIME: bool = false;
+/// Rounds between session active-time status updates (profile setting
+/// `session_active_time_rounds`); 1 means every round.
+pub const DEFAULT_SESSION_ACTIVE_TIME_ROUNDS: u64 = 1;
+/// Report the host's local wall-clock time in the round status (profile
+/// setting `wall_clock_timestamp`), default off.
+pub const DEFAULT_WALL_CLOCK_TIMESTAMP: bool = false;
+/// Rounds between wall-clock timestamp status updates (profile setting
+/// `wall_clock_timestamp_rounds`); 1 means every round.
+pub const DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS: u64 = 1;
 /// Default and accepted range for the profile shell-execution timeout.
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
 /// Default non-execution turn timeout in seconds (0 = no cap).
@@ -693,6 +705,18 @@ pub struct AiConfig {
     /// Show the turn summary block after a turn (resolved profile setting
     /// `turn_summary`; default on).
     pub turn_summary: bool,
+    /// Inject the session's cumulative active time as round-status harness
+    /// metadata every `session_active_time_rounds` rounds (resolved profile
+    /// setting `session_active_time`; default off).
+    pub session_active_time: bool,
+    /// Rounds between active-time status updates; 1 means every round.
+    pub session_active_time_rounds: u64,
+    /// Inject the host's local wall-clock time as round-status harness
+    /// metadata every `wall_clock_timestamp_rounds` rounds (resolved profile
+    /// setting `wall_clock_timestamp`; default off).
+    pub wall_clock_timestamp: bool,
+    /// Rounds between wall-clock status updates; 1 means every round.
+    pub wall_clock_timestamp_rounds: u64,
     /// Execute a shell call printed as exact JSON text (resolved
     /// profile setting `textual_tool_calls = "execute"`; default off).
     pub textual_tool_calls_execute: bool,
@@ -779,6 +803,10 @@ impl Default for AiConfig {
             reasoning_lines: DEFAULT_REASONING_LINES,
             reasoning_keep: DEFAULT_REASONING_KEEP,
             turn_summary: DEFAULT_TURN_SUMMARY,
+            session_active_time: DEFAULT_SESSION_ACTIVE_TIME,
+            session_active_time_rounds: DEFAULT_SESSION_ACTIVE_TIME_ROUNDS,
+            wall_clock_timestamp: DEFAULT_WALL_CLOCK_TIMESTAMP,
+            wall_clock_timestamp_rounds: DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS,
             textual_tool_calls_execute: false,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -1749,6 +1777,10 @@ pub fn config_for(
         reasoning_lines: DEFAULT_REASONING_LINES,
         reasoning_keep: DEFAULT_REASONING_KEEP,
         turn_summary: DEFAULT_TURN_SUMMARY,
+        session_active_time: DEFAULT_SESSION_ACTIVE_TIME,
+        session_active_time_rounds: DEFAULT_SESSION_ACTIVE_TIME_ROUNDS,
+        wall_clock_timestamp: DEFAULT_WALL_CLOCK_TIMESTAMP,
+        wall_clock_timestamp_rounds: DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS,
         textual_tool_calls_execute: false,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,

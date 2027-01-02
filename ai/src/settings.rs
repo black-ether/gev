@@ -23,7 +23,9 @@ use crate::client::{
     DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
     DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_KEEP,
     DEFAULT_REASONING_LINES, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
-    DEFAULT_TURN_SUMMARY, DEFAULT_TURN_TIMEOUT_S,
+    DEFAULT_SESSION_ACTIVE_TIME, DEFAULT_SESSION_ACTIVE_TIME_ROUNDS,
+    DEFAULT_TURN_SUMMARY, DEFAULT_TURN_TIMEOUT_S, DEFAULT_WALL_CLOCK_TIMESTAMP,
+    DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_REASONING_LINES, MAX_SHELL_TIMEOUT_SECONDS,
     MIN_SHELL_TIMEOUT_SECONDS,
@@ -271,6 +273,44 @@ static REGISTRY: &[SettingDef] = &[
         kind: Kind::Pick(ON_OFF_CHOICES),
         scope: Scope::Profile,
         description: "Show the turn summary block after a turn",
+    },
+    SettingDef {
+        key: "session_active_time",
+        label: "Session active time",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Report the session's cumulative active time in the round status",
+    },
+    SettingDef {
+        key: "session_active_time_rounds",
+        label: "Active time every",
+        group: Group::Display,
+        kind: Kind::Int {
+            min: 1,
+            max: u64::MAX,
+        },
+        scope: Scope::Profile,
+        description: "Rounds between session active-time status updates (1 = every round)",
+    },
+    SettingDef {
+        key: "wall_clock_timestamp",
+        label: "Wall-clock timestamp",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Report the local wall-clock timestamp in the round status",
+    },
+    SettingDef {
+        key: "wall_clock_timestamp_rounds",
+        label: "Timestamp every",
+        group: Group::Display,
+        kind: Kind::Int {
+            min: 1,
+            max: u64::MAX,
+        },
+        scope: Scope::Profile,
+        description: "Rounds between wall-clock status updates (1 = every round)",
     },
     SettingDef {
         key: "recording",
@@ -733,6 +773,18 @@ impl SettingDef {
             "turn_summary" => SettingValue::Pick(
                 if DEFAULT_TURN_SUMMARY { "on" } else { "off" }.to_string(),
             ),
+            "session_active_time" => SettingValue::Pick(
+                if DEFAULT_SESSION_ACTIVE_TIME { "on" } else { "off" }.to_string(),
+            ),
+            "session_active_time_rounds" => {
+                SettingValue::Int(DEFAULT_SESSION_ACTIVE_TIME_ROUNDS)
+            }
+            "wall_clock_timestamp" => SettingValue::Pick(
+                if DEFAULT_WALL_CLOCK_TIMESTAMP { "on" } else { "off" }.to_string(),
+            ),
+            "wall_clock_timestamp_rounds" => {
+                SettingValue::Int(DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS)
+            }
             "shell_timeout_seconds" => SettingValue::Int(DEFAULT_SHELL_TIMEOUT_SECONDS),
             "turn_timeout_s" => SettingValue::Int(DEFAULT_TURN_TIMEOUT_S),
             "recording" => SettingValue::Pick(
@@ -1028,6 +1080,16 @@ impl SettingDef {
             "reasoning_lines" => DEFAULT_REASONING_LINES.to_string(),
             "reasoning_keep" => format!("\"{}\"", if DEFAULT_REASONING_KEEP { "on" } else { "off" }),
             "turn_summary" => format!("\"{}\"", if DEFAULT_TURN_SUMMARY { "on" } else { "off" }),
+            "session_active_time" => format!(
+                "\"{}\"",
+                if DEFAULT_SESSION_ACTIVE_TIME { "on" } else { "off" }
+            ),
+            "session_active_time_rounds" => DEFAULT_SESSION_ACTIVE_TIME_ROUNDS.to_string(),
+            "wall_clock_timestamp" => format!(
+                "\"{}\"",
+                if DEFAULT_WALL_CLOCK_TIMESTAMP { "on" } else { "off" }
+            ),
+            "wall_clock_timestamp_rounds" => DEFAULT_WALL_CLOCK_TIMESTAMP_ROUNDS.to_string(),
             "schedule_tool" => crate::schedule::DEFAULT_SCHEDULE_TOOL.to_string(),
             "edit_tool" => true.to_string(),
             "edit_diff" => format!("\"{}\"", DEFAULT_EDIT_DIFF.as_str()),
@@ -1519,6 +1581,14 @@ impl SettingsStore {
             "turn_timeout_s" => numeric_option_state(def, profile.turn_timeout_s),
             "reasoning_keep" => on_off_option_state(def, profile.reasoning_keep),
             "turn_summary" => on_off_option_state(def, profile.turn_summary),
+            "session_active_time" => on_off_option_state(def, profile.session_active_time),
+            "session_active_time_rounds" => {
+                numeric_option_state(def, profile.session_active_time_rounds)
+            }
+            "wall_clock_timestamp" => on_off_option_state(def, profile.wall_clock_timestamp),
+            "wall_clock_timestamp_rounds" => {
+                numeric_option_state(def, profile.wall_clock_timestamp_rounds)
+            }
             "recording" => on_off_option_state(def, profile.recording),
             "markdown" => on_off_option_state(def, profile.markdown),
             "quiet" => on_off_option_state(def, profile.quiet),
@@ -2310,6 +2380,20 @@ fn profile_changes_for_set(
         "turn_summary" => {
             changes.turn_summary = Some(Some(parse_on_off(&text()?, "turn_summary")?))
         }
+        "session_active_time" => {
+            changes.session_active_time =
+                Some(Some(parse_on_off(&text()?, "session_active_time")?))
+        }
+        "session_active_time_rounds" => {
+            changes.session_active_time_rounds = Some(Some(number()?))
+        }
+        "wall_clock_timestamp" => {
+            changes.wall_clock_timestamp =
+                Some(Some(parse_on_off(&text()?, "wall_clock_timestamp")?))
+        }
+        "wall_clock_timestamp_rounds" => {
+            changes.wall_clock_timestamp_rounds = Some(Some(number()?))
+        }
         "recording" => changes.recording = Some(Some(parse_on_off(&text()?, "recording")?)),
         "markdown" => changes.markdown = Some(Some(parse_on_off(&text()?, "markdown")?)),
         "quiet" => changes.quiet = Some(Some(parse_on_off(&text()?, "quiet")?)),
@@ -2400,6 +2484,10 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "shell_env_allow" => changes.shell_env_allow = Some(None),
         "reasoning_keep" => changes.reasoning_keep = Some(None),
         "turn_summary" => changes.turn_summary = Some(None),
+        "session_active_time" => changes.session_active_time = Some(None),
+        "session_active_time_rounds" => changes.session_active_time_rounds = Some(None),
+        "wall_clock_timestamp" => changes.wall_clock_timestamp = Some(None),
+        "wall_clock_timestamp_rounds" => changes.wall_clock_timestamp_rounds = Some(None),
         "recording" => changes.recording = Some(None),
         "markdown" => changes.markdown = Some(None),
         "quiet" => changes.quiet = Some(None),
@@ -2486,6 +2574,10 @@ mod tests {
             "reasoning_lines",
             "reasoning_keep",
             "turn_summary",
+            "session_active_time",
+            "session_active_time_rounds",
+            "wall_clock_timestamp",
+            "wall_clock_timestamp_rounds",
             "shell_timeout_seconds",
             "turn_timeout_s",
             "recording",

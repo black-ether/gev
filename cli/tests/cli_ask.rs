@@ -3704,3 +3704,53 @@ fn quiet_mode_suppresses_the_agents_md_announce_but_keeps_injection() {
     assert!(system.contains("quiet instructions"), "{system}");
     assert_eq!(stub.dropped(), 0);
 }
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn round_status_profile_settings_display_inject_and_record_the_same_snapshot() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("round-status", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("timed.toml"),
+        "provider = \"Cli Alpha\"\nsession_active_time = \"on\"\nsession_active_time_rounds = 1\nwall_clock_timestamp = \"on\"\nwall_clock_timestamp_rounds = 1\n",
+    )
+    .unwrap();
+    let output = home.run(&["--no-log", "--profile", "timed", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    // Displayed: the status line the CLI prints for the round.
+    let line = err
+        .lines()
+        .find(|line| line.starts_with("Active: "))
+        .unwrap_or_else(|| panic!("status line missing: {err}"));
+    assert!(line.contains(" · "), "{line}");
+    let stamp = line.rsplit(" · ").next().unwrap();
+    // Injected: the same values, as harness metadata, in that round's request.
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let system = system_message(&bodies[0]);
+    assert!(system.contains("<gev_harness_status>"), "{system}");
+    assert!(system.contains("not user input"), "{system}");
+    assert!(
+        system.contains(&format!("Active time: {}", line["Active: ".len()..].split(" · ").next().unwrap())),
+        "{system}"
+    );
+    assert!(system.contains(&format!("Timestamp: {stamp}")), "{system}");
+    assert_eq!(stub.dropped(), 0);
+
+    // A profile with both settings off shows no status and injects nothing.
+    let stub = start_stub(REPLY);
+    let home = stored_home("round-status-off", &stub);
+    let output = home.run(&["--no-log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("Active: "),
+        "{}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert!(!system_message(&bodies[0]).contains("gev_harness_status"));
+    assert_eq!(stub.dropped(), 0);
+}

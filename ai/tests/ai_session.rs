@@ -282,6 +282,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::Collapse { .. } => "collapse".to_string(),
             Outcome::ToolResultTrim { .. } => "tool-result-trim".to_string(),
             Outcome::TurnSummary(_) => "turn-summary".to_string(),
+            Outcome::RoundStatus(_) => "round-status".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
             Outcome::ExecutionOutput { .. } => "execution-output".to_string(),
