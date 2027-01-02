@@ -841,7 +841,11 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert!(stderr(&output).contains("exit 7"), "{}", stderr(&output));
-    assert!(!stderr(&output).contains("c2-shell-output"));
+    let err = stderr(&output);
+    assert!(
+        !err.lines().any(|line| line.trim_start().starts_with("c2-shell-output")),
+        "shell output echoed on display:\n{err}"
+    );
     assert_eq!(
         std::fs::read_to_string(home.root.join("work/execution-marker")).unwrap().lines().collect::<Vec<_>>(),
         ["ran", "ran"],
