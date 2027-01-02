@@ -289,6 +289,9 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
                         ]}),
                     ),
                     inspect,
+                    edit_call_with(3, "create", &serde_json::json!({
+                        "op":"create","path":"new.txt","content":"utf8 λ",
+                    })),
                 ],
                 "",
                 (0, 0),
@@ -350,6 +353,16 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
             assert_eq!(range["status"], "refused");
             assert_eq!(range["range_edit"]["failure"], "custody");
             assert!(range["range_edit"].get("result").is_none());
+        }
+        let created = events_of(&rows, "native_result").into_iter()
+            .find(|row| row["provider_call_id"] == "create").unwrap();
+        if released {
+            assert_eq!(std::fs::read_to_string(tmp.0.join("new.txt")).unwrap(), "utf8 λ");
+            assert_eq!(created["create_edit"]["files"][0]["status"], "committed");
+        } else {
+            assert!(!tmp.0.join("new.txt").exists());
+            assert_eq!(created["error_kind"], "custody");
+            assert_eq!(created["create_edit"]["files"][0]["status"], "not_attempted");
         }
         assert_eq!(session.abandon_custody().is_none(), released);
     }
@@ -469,6 +482,61 @@ fn edit_cancellation_skips_pending_writes_and_preserves_a_committed_exchange() {
             assert_eq!(results[2].status, ToolStatus::Cancelled);
         }
     }
+}
+
+#[test]
+fn native_create_waits_for_a_shell_created_parent_before_following_shell_reads_it() {
+    let tmp = TempDir::new("create-barrier");
+    let workspace = tmp.0.path().to_owned();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                native_call(0, "prepare", r#"{"command":"create parent"}"#),
+                edit_call_with(
+                    1,
+                    "create",
+                    &serde_json::json!({
+                        "op":"create","path":"parent/new.txt","content":"λ\r\nend",
+                    }),
+                ),
+                native_call(2, "read", r#"{"command":"read file"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let executor = ProbeExecutor::new(move |request, _| {
+        let parent = workspace.join("parent");
+        let output = if request.command == "create parent" {
+            std::fs::create_dir(&parent).unwrap();
+            "ready".into()
+        } else {
+            std::fs::read_to_string(parent.join("new.txt")).unwrap()
+        };
+        text_result(request.execution_id, ExecOutcome::Exited(0), &output)
+    });
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(executor));
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, Outcome::FileChanges {
+        source: gev_ai::session::FileChangeSource::DirectEdit, files, ..
+    } if files[0].classification == gev_ai::session::FileChangeClassification::Created)));
+    assert_eq!(
+        std::fs::read(tmp.0.join("parent/new.txt")).unwrap(),
+        "λ\r\nend".as_bytes()
+    );
+    let requests = lock_unpoisoned(&stub.bodies);
+    let follow: serde_json::Value = serde_json::from_slice(&requests[1]).unwrap();
+    let messages = follow["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message["tool_call_id"] == "read"
+            && message["content"].as_str().unwrap().contains('λ')));
 }
 
 #[test]

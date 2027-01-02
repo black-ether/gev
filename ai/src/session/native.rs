@@ -27,6 +27,7 @@ impl AdvertisedTools {
 enum EditResultDetails<'a> {
     Range(&'a RangeDetails),
     Batch(&'a BatchReport),
+    Create(&'a BatchReport),
 }
 
 struct EditWrite<'a> {
@@ -34,6 +35,7 @@ struct EditWrite<'a> {
     replacement_count: Option<usize>,
     range_details: Option<&'a RangeDetails>,
     file_index: Option<usize>,
+    created: bool,
 }
 
 pub(super) struct ScheduleInFlight {
@@ -1583,19 +1585,25 @@ impl Session {
         self.refresh_custody_hold();
         let mut range_details = None;
         let mut batch_report = None;
+        let mut create_report = None;
         let call = &self.pending_batch.as_ref().unwrap().calls()[index];
         let (status, error, text) = if self.execution_active() {
-            let text = if let Ok(NativeArguments::Edit(EditArguments::Files(files))) =
-                &call.decoded_arguments
-            {
-                let report = BatchReport::custody_refusal(files);
-                let text = report.text();
-                batch_report = Some(report);
-                text
-            } else {
-                crate::edit::bounded_refusal(
+            let text = match &call.decoded_arguments {
+                Ok(NativeArguments::Edit(EditArguments::Files(files))) => {
+                    let report = BatchReport::custody_refusal(files);
+                    let text = report.text();
+                    batch_report = Some(report);
+                    text
+                }
+                Ok(NativeArguments::Edit(EditArguments::Create(create))) => {
+                    let report = BatchReport::create_custody_refusal(&create.path);
+                    let text = report.text();
+                    create_report = Some(report);
+                    text
+                }
+                _ => crate::edit::bounded_refusal(
                     "Edit refused because earlier shell custody or cleanup is unresolved.",
-                )
+                ),
             };
             (ToolStatus::Refused, Some(ToolResultError::Custody), text)
         } else {
@@ -1614,6 +1622,7 @@ impl Session {
                                     replacement_count,
                                     range_details: None,
                                     file_index: None,
+                                    created: false,
                                 },
                                 outcomes,
                             );
@@ -1642,6 +1651,7 @@ impl Session {
                                     replacement_count: Some(edit.edits.len()),
                                     range_details: None,
                                     file_index: Some(file_index),
+                                    created: false,
                                 },
                                 outcomes,
                             );
@@ -1650,6 +1660,32 @@ impl Session {
                     let status = report.status();
                     let text = report.text();
                     batch_report = Some(report);
+                    (
+                        status,
+                        (status != ToolStatus::Succeeded).then_some(ToolResultError::Execution),
+                        text,
+                    )
+                }
+                Ok(NativeArguments::Edit(EditArguments::Create(args))) => {
+                    let (report, applied) = args.apply(Some(&self.worktree_dir()));
+                    if let Some(applied) = applied {
+                        let path = args.path.clone();
+                        self.record_applied_edit(
+                            index,
+                            &applied,
+                            EditWrite {
+                                supplied_path: &path,
+                                replacement_count: None,
+                                range_details: None,
+                                file_index: Some(1),
+                                created: true,
+                            },
+                            outcomes,
+                        );
+                    }
+                    let status = report.status();
+                    let text = report.text();
+                    create_report = Some(report);
                     (
                         status,
                         (status != ToolStatus::Succeeded).then_some(ToolResultError::Execution),
@@ -1677,13 +1713,18 @@ impl Session {
                                         replacement_count: None,
                                         range_details: range_details.as_ref(),
                                         file_index: None,
+                                        created: false,
                                     },
                                     outcomes,
                                 );
                             }
                             (ToolStatus::Succeeded, None, success.message)
                         }
-                        Err(reason) => (ToolStatus::Refused, Some(ToolResultError::Execution), reason),
+                        Err(reason) => (
+                            ToolStatus::Refused,
+                            Some(ToolResultError::Execution),
+                            reason,
+                        ),
                     }
                 }
                 Err(error) => (
@@ -1708,6 +1749,7 @@ impl Session {
             batch_report
                 .as_ref()
                 .map(EditResultDetails::Batch)
+                .or_else(|| create_report.as_ref().map(EditResultDetails::Create))
                 .or_else(|| range_details.as_ref().map(EditResultDetails::Range)),
             Some(outcomes),
         );
@@ -1728,10 +1770,16 @@ impl Session {
             replacement_count,
             range_details,
             file_index,
+            created,
         } = write;
         // Always build the A3 unified-hunk evidence so the live display can
         // use it even when recording is off; never re-read the file here.
-        let evidence = applied.evidence(Path::new(supplied_path), true);
+        let supplied = Path::new(supplied_path);
+        let evidence = if created {
+            applied.creation_evidence(supplied)
+        } else {
+            applied.evidence(supplied, true)
+        };
         let source = FileChangeSource::DirectEdit;
         if let Some(log) = &self.log {
             let invocation = batch.slots[index].invocation;
@@ -1755,7 +1803,7 @@ impl Session {
                 "removed_lines": evidence.removed_lines,
                 "before_bytes": applied.before.len(),
                 "after_bytes": applied.after.len(),
-                "before_sha256": ailog::sha256_hex(&applied.before),
+                "before_sha256": (!created).then(|| ailog::sha256_hex(&applied.before)),
                 "after_sha256": ailog::sha256_hex(&applied.after),
             });
             if let Some(count) = replacement_count {
@@ -1765,26 +1813,35 @@ impl Session {
                 fields["range_edit"] = serde_json::json!(details);
             }
             if let Some(file_index) = file_index {
-                fields["role"] = "replace".into();
+                fields["role"] = if created { "create" } else { "replace" }.into();
                 fields["file_index"] = file_index.into();
                 fields["before_lines"] = crate::edit::count_lines(&applied.before).into();
                 fields["after_lines"] = crate::edit::count_lines(&applied.after).into();
+            }
+            if created {
+                fields["before_exists"] = false.into();
             }
             log.edit_applied(turn, &name, fields, evidence.diff.as_deref());
         }
         let files = vec![FileChange {
             path: crate::edit::summary_path(supplied_path),
-            classification: FileChangeClassification::Modified,
+            classification: if created {
+                FileChangeClassification::Created
+            } else {
+                FileChangeClassification::Modified
+            },
             added_lines: evidence.added_lines as u64,
             removed_lines: evidence.removed_lines as u64,
             binary: false,
         }];
-        let direct_diff = Some(match ailog::scrub_diff_preview(&self.secrets, evidence.diff.as_deref()) {
-            Ok(text) => DirectEditDiff::Available(text),
-            Err("redacted") => DirectEditDiff::Redacted,
-            Err("omitted_size") => DirectEditDiff::OmittedSize,
-            Err(_) => DirectEditDiff::UnsafeToScrub,
-        });
+        let direct_diff = Some(
+            match ailog::scrub_diff_preview(&self.secrets, evidence.diff.as_deref()) {
+                Ok(text) => DirectEditDiff::Available(text),
+                Err("redacted") => DirectEditDiff::Redacted,
+                Err("omitted_size") => DirectEditDiff::OmittedSize,
+                Err(_) => DirectEditDiff::UnsafeToScrub,
+            },
+        );
         self.segments.record_file_changes(source, files.clone());
         outcomes.push(Outcome::FileChanges {
             source,
@@ -2205,6 +2262,9 @@ impl Session {
                 match edit_details {
                     Some(EditResultDetails::Batch(report)) => {
                         payload["batch_edit"] = serde_json::json!(report);
+                    }
+                    Some(EditResultDetails::Create(report)) => {
+                        payload["create_edit"] = serde_json::json!(report);
                     }
                     Some(EditResultDetails::Range(details)) => {
                         payload["range_edit"] = serde_json::json!(details);

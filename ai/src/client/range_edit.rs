@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::{present, EditArguments, ExactEdit, Replacement};
+use super::{present, CreateEdit, EditArguments, ExactEdit, Replacement};
 
 pub(crate) const INSPECT_GUIDANCE: &str =
     "Call inspect with the exact first and last lines of the intended range. Check the preview before mutating.";
@@ -137,6 +137,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 pub(super) struct EditFields {
     pub(super) op: Option<String>,
     pub(super) path: Option<String>,
+    pub(super) content: Option<String>,
     pub(super) edits: Option<Vec<Replacement>>,
     pub(super) files: Option<Vec<ExactEdit>>,
     pub(super) source: Option<SourceFields>,
@@ -147,7 +148,25 @@ pub(super) struct EditFields {
 impl EditFields {
     pub(super) fn finish<E: de::Error>(self) -> Result<EditArguments, E> {
         let op = self.op.as_deref().unwrap_or("replace");
+        if op == "create" {
+            if self.edits.is_some() || self.files.is_some() || self.source.is_some()
+                || self.destination.is_some() || self.new.is_some()
+            {
+                return Err(E::custom(
+                    "Create accepts only op, path and content. Send replacements or range operations as separate calls.",
+                ));
+            }
+            return Ok(EditArguments::Create(CreateEdit {
+                path: self.path.ok_or_else(|| E::custom("Create requires a path. Name a new file in an existing directory."))?,
+                content: self.content.ok_or_else(|| E::custom("Create requires string content. Use an empty string for an empty file."))?,
+            }));
+        }
         if op == "replace" {
+            if self.content.is_some() {
+                return Err(E::custom(
+                    "To create a file, set op to create and supply only path and content. For exact replacement, remove content and use edits or files.",
+                ));
+            }
             if self.new.is_some() {
                 return Err(E::custom(
                     "found `new` outside \"edits\". Wrap the pair in an \"edits\" array.",
@@ -175,7 +194,7 @@ impl EditFields {
         }
         if !matches!(op, "inspect" | "move" | "copy" | "delete" | "replace_range") {
             return Err(E::custom(
-                "Unknown op. Use replace, inspect, move, copy, delete or replace_range.",
+                "Unknown op. Use replace, create, inspect, move, copy, delete or replace_range.",
             ));
         }
 
@@ -183,6 +202,7 @@ impl EditFields {
             op,
             [
                 ("path", self.path.is_some()),
+                ("content", self.content.is_some()),
                 ("edits", self.edits.is_some()),
                 ("files", self.files.is_some()),
                 (

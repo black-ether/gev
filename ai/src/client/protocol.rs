@@ -94,7 +94,7 @@ pub(crate) const RELOCATION_GUIDANCE: &str =
 fn edit_tool_declaration() -> serde_json::Value {
     let path = serde_json::json!({
         "type": "string",
-        "description": "One existing file. Use an absolute path or a path relative to the pinned invocation directory."
+        "description": "One file. Use an absolute path or a path relative to the pinned invocation directory."
     });
     let edits = serde_json::json!({
         "type": "array",
@@ -116,7 +116,7 @@ fn edit_tool_declaration() -> serde_json::Value {
         "function": {
             "name": EDIT_TOOL_NAME,
             "description": format!(
-                "Prefer native edit for supported file modifications. Use shell when edit is unsuitable. Omit op or use replace. Supply either path and edits, or files with 1–{MAX_EDIT_FILES} entries. A one-entry list behaves like the single-file form and returns a per-file result. Examples: {EDIT_FORMAT_EXAMPLE} or {EDIT_FILES_EXAMPLE}\n\
+                "Prefer native edit for direct file creation and modification. Use shell when edit cannot express the operation or is unsuitable. To create a file use {EDIT_CREATE_EXAMPLE}. Supply the full content as a string. The parent must exist and the destination must be absent. For exact replacements omit op or use replace. Supply either path and edits, or files with 1–{MAX_EDIT_FILES} entries. A one-entry list behaves like the single-file form and returns a per-file result. Examples: {EDIT_FORMAT_EXAMPLE} or {EDIT_FILES_EXAMPLE}\n\
                  Each old must occur exactly once in its original file; include surrounding lines to make it unique. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, if a closest block is shown, check that it is the code you meant before copying old from it; otherwise reread the relevant lines. Lists validate and stage all files before publishing in order. If a later file fails, earlier writes remain. Reread and retry only the unfinished files named in the result.\n\
                  For a guarded line range, use inspect with source.path, start, end, and the exact first and last lines, excluding their endings and the file BOM. Check the preview before mutating. Read more source context if the preview is insufficient. Supply source.path, start, end and the returned fingerprint for move, copy, delete and replace_range. Supply new for replace_range. Range calls handle one operation at a time.\n\
                  For move and copy, supply destination with the exact anchor and the before line in the original destination file. Use move only within one file. Copy can use the same file or a different existing file. {RELOCATION_GUIDANCE} The fingerprint returned by copy describes the destination. Earlier shell calls and schedule submissions settle before any edit call. Later shell calls see committed changes."
@@ -127,10 +127,14 @@ fn edit_tool_declaration() -> serde_json::Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["replace", "inspect", "move", "copy", "delete", "replace_range"],
-                        "description": "Defaults to replace. Use either path and edits or files for replace."
+                        "enum": ["replace", "inspect", "move", "copy", "delete", "replace_range", "create"],
+                        "description": "Defaults to replace. Use path and edits or files for replace. Use path and content for create."
                     },
                     "path": path,
+                    "content": {
+                        "type": "string",
+                        "description": "Create only. Full file content as UTF-8. Use an empty string to create an empty file."
+                    },
                     "edits": edits,
                     "files": {
                         "type": "array",
@@ -338,6 +342,8 @@ pub(crate) const EDIT_FORMAT_EXAMPLE: &str =
     r#"{"path":"file.py","edits":[{"old":"A","new":"B"}]}"#;
 
 const EDIT_FILES_EXAMPLE: &str = r#"{"files":[{"path":"a.txt","edits":[{"old":"A","new":"B"}]},{"path":"b.txt","edits":[{"old":"X","new":"Y"}]}]}"#;
+const EDIT_CREATE_EXAMPLE: &str =
+    r#"{"op":"create","path":"new.txt","content":"hello\n"}"#;
 const EDIT_FILES_COUNT: &str =
     "Supply 1–8 entries in files. Add an entry or split the list into smaller requests.";
 
@@ -348,6 +354,13 @@ pub struct ExactEdit {
     pub(crate) edits: Vec<Replacement>,
 }
 
+/// Creation of one new regular file with exact UTF-8 content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateEdit {
+    pub(crate) path: String,
+    pub(crate) content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replacement {
     pub(crate) old: String,
@@ -356,7 +369,7 @@ pub(crate) struct Replacement {
 
 fn edit_schema_error(detail: &str) -> String {
     crate::edit::bounded_refusal(&format!(
-        "Invalid edit arguments.\n{detail}\nCorrect format:\n{EDIT_FORMAT_EXAMPLE}\nList form:\n{EDIT_FILES_EXAMPLE}"
+        "Invalid edit arguments.\n{detail}\nCorrect format:\n{EDIT_FORMAT_EXAMPLE}\nList form:\n{EDIT_FILES_EXAMPLE}\nCreate:\n{EDIT_CREATE_EXAMPLE}"
     ))
 }
 
@@ -692,6 +705,7 @@ impl<'de> Deserialize<'de> for FileList {
 pub enum EditArguments {
     Exact(ExactEdit),
     Files(Vec<ExactEdit>),
+    Create(CreateEdit),
     Range(RangeEdit),
 }
 
@@ -719,6 +733,7 @@ impl<'de> Deserialize<'de> for EditArguments {
                     match key.as_str() {
                         "op" => read_field!(op, map.next_value_seed(FieldString("op"))?),
                         "path" => read_field!(path, map.next_value_seed(FieldString("path"))?),
+                        "content" => read_field!(content, map.next_value_seed(FieldString("content"))?),
                         "edits" => read_field!(edits, map.next_value::<EditList>()?.0),
                         "files" => read_field!(files, map.next_value::<FileList>()?.0),
                         "source" => read_field!(source, map.next_value::<Object<_>>()?.0),
@@ -808,6 +823,7 @@ impl EditArguments {
         match self {
             Self::Exact(exact) => format!("edit {}", exact.path),
             Self::Files(files) => format!("edit ({} files)", files.len()),
+            Self::Create(create) => format!("edit create {}", crate::edit::summary_path(&create.path)),
             Self::Range(range) => format!("edit {}", range.source.path),
         }
     }

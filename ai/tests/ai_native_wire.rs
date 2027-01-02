@@ -1026,6 +1026,101 @@ fn native_edit_files_bounds_and_strict_nested_arguments() {
 }
 
 #[test]
+fn native_create_arguments_keep_exact_content_and_refuse_mixed_forms() {
+    use gev_ai::client::EditArguments;
+    let valid = [
+        json!({"op":"create","path":"new.txt","content":""}).to_string(),
+        json!({"content":"\u{feff}λ\r\nend","path":"new.txt","op":"create"}).to_string(),
+    ];
+    let invalid = [
+        (r#"{"path":"a","content":"CANARY"}"#, "set op to create"),
+        (
+            r#"{"op":"replace","path":"a","content":"CANARY"}"#,
+            "remove content",
+        ),
+        (r#"{"op":"create","content":""}"#, "Create requires a path"),
+        (
+            r#"{"op":"create","path":"a"}"#,
+            "Create requires string content",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":null}"#,
+            "expected a string",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":{"CANARY":1}}"#,
+            "expected a string",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","edits":[{"old":"x","new":"y"}]}"#,
+            "Create accepts only op, path and content",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","files":[{"path":"a","edits":[{"old":"x","new":"y"}]}]}"#,
+            "Create accepts only op, path and content",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","source":{"path":"a","start":1,"end":1}}"#,
+            "Create accepts only op, path and content",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","new":"CANARY"}"#,
+            "Create accepts only op, path and content",
+        ),
+        (
+            r#"{"op":"inspect","content":"CANARY","source":{"path":"a","start":1,"end":1,"first":"x","last":"x"}}"#,
+            "is not allowed for inspect",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","content":"CANARY"}"#,
+            "duplicate field",
+        ),
+        (
+            r#"{"op":"create","path":"a","content":"","extra":"CANARY"}"#,
+            "unknown edit field",
+        ),
+    ];
+    let frames: Vec<_> = valid
+        .iter()
+        .map(String::as_str)
+        .chain(invalid.iter().map(|(args, _)| *args))
+        .enumerate()
+        .map(|(index, args)| {
+            choice_event(
+                call_delta(
+                    index as u64,
+                    Some(&format!("new-{index}")),
+                    Some("function"),
+                    Some("edit"),
+                    Some(args),
+                ),
+                None,
+            )
+        })
+        .chain([choice_event(json!({}), Some("tool_calls"))])
+        .collect();
+    let (events, stub) = run_response(sse_response(&frames, true));
+    let calls = &completed(&events).calls;
+    assert_eq!(calls.len(), valid.len() + invalid.len());
+    for (call, args) in calls.iter().zip(&valid) {
+        assert_eq!(&call.arguments_json, args);
+        assert!(matches!(
+            call.decoded_arguments,
+            Ok(NativeArguments::Edit(EditArguments::Create(_)))
+        ));
+    }
+    for (call, (_, expected)) in calls[valid.len()..].iter().zip(invalid) {
+        assert!(
+            matches!(&call.decoded_arguments, Err(CallArgumentError::InvalidArguments(reason))
+            if reason.contains(expected) && !reason.contains("CANARY")),
+            "{:?}",
+            call.decoded_arguments
+        );
+    }
+    stub.finish();
+}
+
+#[test]
 fn interleaved_multi_call_response_orders_by_index_and_repeats_identity_aliases() {
     let payloads = [
         choice_event(json!({"content": "Working."}), None),

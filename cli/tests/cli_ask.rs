@@ -381,6 +381,114 @@ fn production_multi_file_edit_one_shot_with_and_without_shell() {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn create_call(index: usize, id: &str, path: &str, content: &str) -> serde_json::Value {
+    let args = serde_json::json!({"op":"create","path":path,"content":content});
+    let mut call = shell_call(index, id, &args.to_string());
+    call["function"]["name"] = "edit".into();
+    call
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn assert_create_sidecar(dir: &std::path::Path, path: &str, contents: &[u8], diff: &str) {
+    let rows = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let writes: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["kind"] == "edit_applied" && row["supplied_path"] == path)
+        .collect();
+    assert_eq!(writes.len(), 1);
+    let write = &writes[0];
+    assert_eq!(write["role"], "create");
+    assert_eq!(write["before_exists"], false);
+    assert!(write["before_sha256"].is_null());
+    assert_eq!(write["after_sha256"], gev_ai::ailog::sha256_hex(contents));
+    assert_eq!(write["diff_status"], "stored");
+    let payload = dir.join(write["payload"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(payload).unwrap(), diff);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_native_create_with_shell_disabled_records_empty_and_nonempty_files() {
+    use serde_json::Value;
+
+    let content = "\u{feff}λ\r\nlast";
+    let stub = shell_stub(vec![
+        native_shell_reply(&[
+            create_call(0, "empty", "empty.txt", ""),
+            create_call(1, "create", "text.txt", content),
+            create_call(2, "collision", "text.txt", "losing content"),
+        ]),
+        sse_reply(REPLY),
+    ]);
+    let home = shell_home(&stub);
+    let work = home.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = shell_command(
+        &home,
+        &["--log", "--no-shell", "Create the fixture files"],
+        &env,
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(
+        std::fs::read(work.join("text.txt")).unwrap(),
+        content.as_bytes()
+    );
+    assert!(std::fs::read(work.join("empty.txt")).unwrap().is_empty());
+
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    let first: Value = serde_json::from_str(&bodies[0]).unwrap();
+    let tools = first["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|tool| tool["function"]["name"] == "shell"));
+    let edit = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "edit")
+        .unwrap();
+    assert_eq!(
+        edit["function"]["parameters"]["properties"]["content"]["type"],
+        "string"
+    );
+    assert!(edit["function"]["description"]
+        .as_str()
+        .unwrap()
+        .contains(r#"{"op":"create","path":"new.txt","content":"hello\n"}"#));
+    let follow: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let result = |id: &str| -> Value {
+        let message = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap();
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        result("empty")["files"][0],
+        serde_json::json!({
+            "index":1, "path":"empty.txt", "status":"committed","bytes":0
+        })
+    );
+    assert_eq!(result("create")["files"][0]["bytes"], content.len());
+    assert_eq!(result("collision")["status"], "refused");
+    assert_eq!(
+        result("collision")["files"][0]["reason"],
+        "destination_exists"
+    );
+    let dir = &session_dirs(&logs)[0];
+    assert_create_sidecar(dir, "empty.txt", b"", "--- /dev/null\n+++ empty.txt\n");
+    assert_create_sidecar(dir, "text.txt", content.as_bytes(),
+        "--- /dev/null\n+++ text.txt\n@@ -0,0 +1,2 @@\n+\u{feff}λ\n+last\n\\ No newline at end of file\n");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn assert_edit_sidecar(dir: &std::path::Path, before: &[u8], after: &[u8]) {
     let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
     let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -468,7 +576,7 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
         assert!(parameters.get("required").is_none());
         assert_eq!(
             parameters["properties"]["op"]["enum"],
-            serde_json::json!(["replace", "inspect", "move", "copy", "delete", "replace_range"]),
+            serde_json::json!(["replace", "inspect", "move", "copy", "delete", "replace_range", "create"]),
         );
         assert_eq!(parameters["additionalProperties"], false);
         assert_eq!(parameters["properties"]["edits"]["minItems"], 1);
@@ -2945,6 +3053,54 @@ fn resume_direct_edit(shell: bool) {
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "initial");
         assert_multi_file_edit_log(&dir);
     }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_native_create_records_a_sidecar_and_never_replays_the_mutation() {
+    use std::process::Stdio;
+
+    let stub = shell_stub(vec![
+        sse_reply("seed"),
+        native_shell_reply(&[create_call(0, "create", "new.txt", "new\n")]),
+        sse_reply("done"),
+    ]);
+    let home = stored_home("resume-create", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let seed = home.run_with_env(&["--log", "seed question"], &env);
+    assert_eq!(seed.status.code(), Some(0), "{}", stderr(&seed));
+    let args = ["session", "resume", "1", "--no-shell"];
+    let mut resumed = home
+        .command(&args, &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    resumed
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Create a file\n")
+        .unwrap();
+    let output = resumed.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let path = home.root.join("work/new.txt");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+
+    std::fs::remove_file(&path).unwrap();
+    let reopened = home.run_with_env(&args, &env);
+    assert_eq!(reopened.status.code(), Some(0), "{}", stderr(&reopened));
+    assert!(!path.exists());
+    assert_eq!(stub.bodies().len(), 3);
+    assert_create_sidecar(
+        &session_dirs(&logs)[0],
+        "new.txt",
+        b"new\n",
+        "--- /dev/null\n+++ new.txt\n@@ -0,0 +1,1 @@\n+new\n",
+    );
     assert_eq!(stub.dropped(), 0);
 }
 

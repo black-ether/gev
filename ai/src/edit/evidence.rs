@@ -76,6 +76,27 @@ impl fmt::Write for BoundedDiff {
 type Change = (Range<usize>, Range<usize>);
 
 impl AppliedEdit {
+    pub(crate) fn creation_evidence(&self, supplied_path: &Path) -> Evidence {
+        let after = std::str::from_utf8(&self.after).expect("creation produces UTF-8");
+        let added_lines = line_count(after);
+        let mut out = BoundedDiff::default();
+        let mut render_creation = || {
+            let shown = super::summary_path(&supplied_path.to_string_lossy());
+            writeln!(out, "--- /dev/null\n+++ {shown}")?;
+            if added_lines != 0 {
+                writeln!(out, "@@ -0,0 +1,{added_lines} @@")?;
+                write_lines(&mut out, '+', after)?;
+            }
+            Ok::<_, fmt::Error>(())
+        };
+        let diff = render_creation().ok().map(|()| out.0);
+        Evidence {
+            added_lines,
+            removed_lines: 0,
+            diff,
+        }
+    }
+
     pub(crate) fn evidence(&self, supplied_path: &Path, record: bool) -> Evidence {
         let before = std::str::from_utf8(&self.before).expect("edit was validated as UTF-8");
         let after = std::str::from_utf8(&self.after).expect("edit produces UTF-8");
@@ -227,6 +248,21 @@ fn render(
 mod tests {
     use super::*;
     use crate::client::{ExactEdit, Replacement};
+
+    #[test]
+    fn creation_diff_omits_the_whole_payload_at_the_raw_limit() {
+        let edit = AppliedEdit {
+            path: "new.txt".into(),
+            before: Vec::new(),
+            after: b"line\n".repeat(DIFF_LIMIT / 5),
+            spans: Vec::new(),
+        };
+        let evidence = edit.creation_evidence(Path::new("new.txt"));
+        assert_eq!(evidence.added_lines, DIFF_LIMIT / 5);
+        assert_eq!(evidence.removed_lines, 0);
+        assert!(evidence.diff.is_none());
+    }
+
 
     fn evidence_for(before: &str, old: &str, new: &str, supplied: &Path) -> Evidence {
         let dir = crate::temp::TestDir::new("edit-evidence");

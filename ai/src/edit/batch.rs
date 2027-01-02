@@ -32,9 +32,22 @@ struct Row {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Disposition {
-    Committed { replacements: usize },
-    Failed { phase: Phase, reason: &'static str },
+    Committed {
+        #[serde(flatten)]
+        summary: WriteSummary,
+    },
+    Failed {
+        phase: Phase,
+        reason: &'static str,
+    },
     NotAttempted,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WriteSummary {
+    Replace { replacements: usize },
+    Create { bytes: usize },
 }
 
 #[derive(Serialize)]
@@ -52,28 +65,65 @@ pub(crate) struct BatchReport {
 
 impl BatchReport {
     fn new(files: &[ExactEdit]) -> Self {
+        Self::for_paths(
+            "replace",
+            files.iter().map(|edit| edit.path.as_str()),
+            "Applied exact replacements.",
+        )
+    }
+
+    fn for_create(path: &str) -> Self {
+        Self::for_paths("create", std::iter::once(path), "Created the file.")
+    }
+
+    fn for_paths<'a>(
+        op: &'static str,
+        paths: impl Iterator<Item = &'a str>,
+        message: &str,
+    ) -> Self {
         Self {
-            op: "replace",
+            op,
             status: Status::Succeeded,
-            files: files
-                .iter()
+            files: paths
                 .enumerate()
-                .map(|(offset, edit)| Row {
+                .map(|(offset, path)| Row {
                     index: offset + 1,
-                    path: display_path(&edit.path),
+                    path: display_path(path),
                     disposition: Disposition::NotAttempted,
                 })
                 .collect(),
             cleanup_failed: Vec::new(),
-            message: "Applied exact replacements.".into(),
+            message: message.into(),
             diagnostic: String::new(),
         }
     }
 
     pub(crate) fn custody_refusal(files: &[ExactEdit]) -> Self {
-        let mut report = Self::new(files);
-        report.status = Status::Refused;
-        report.message = "Earlier shell custody or cleanup is unresolved. No files were written. Wait for settlement before retrying.".into();
+        Self::new(files).refuse_custody()
+    }
+
+    pub(crate) fn create_custody_refusal(path: &str) -> Self {
+        Self::for_create(path).refuse_custody()
+    }
+
+    fn refuse_custody(mut self) -> Self {
+        self.status = Status::Refused;
+        self.message = "Earlier shell custody or cleanup is unresolved. No files were written. Wait for settlement before retrying.".into();
+        self
+    }
+
+    pub(super) fn created(path: &str, bytes: usize) -> Self {
+        let mut report = Self::for_create(path);
+        report.files[0].disposition = Disposition::Committed {
+            summary: WriteSummary::Create { bytes },
+        };
+        report
+    }
+
+    pub(super) fn create_failure(path: &str, failure: WriteFailure) -> Self {
+        let mut report = Self::for_create(path);
+        report.mark_failed(0, failure);
+        report.message = "No new file was published.".into();
         report
     }
 
@@ -115,7 +165,9 @@ impl BatchReport {
 
     fn mark_committed(&mut self, offset: usize, edit: &ExactEdit) {
         self.files[offset].disposition = Disposition::Committed {
-            replacements: edit.edits.len(),
+            summary: WriteSummary::Replace {
+                replacements: edit.edits.len(),
+            },
         };
     }
 
@@ -134,7 +186,9 @@ impl BatchReport {
             .count();
         self.status = if written != 0 {
             Status::Partial
-        } else if failure.phase == Phase::Validate || failure.reason == "snapshot_changed" {
+        } else if failure.phase == Phase::Validate
+            || matches!(failure.reason, "snapshot_changed" | "destination_exists")
+        {
             Status::Refused
         } else {
             Status::Failed

@@ -1,4 +1,4 @@
-//! Exact and guarded range edits to existing files.
+//! Native exact replacement, guarded range edits and file creation.
 
 mod batch;
 pub(crate) use batch::{apply as apply_batch, BatchReport};
@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::client::ExactEdit;
+use crate::client::{CreateEdit, ExactEdit};
 #[cfg(test)]
 use crate::client::Replacement;
 
@@ -135,6 +135,29 @@ impl AppliedEdit {
             summary_path(supplied_path),
             coordinates.join(", ")
         )
+    }
+}
+
+impl CreateEdit {
+    pub(crate) fn apply(&self, base: Option<&Path>) -> (BatchReport, Option<AppliedEdit>) {
+        let result = target::CreateTarget::open(&self.path, base)
+            .and_then(|target| target.commit(self.content.as_bytes()));
+        match result {
+            Ok(path) => {
+                let after = self.content.as_bytes().to_vec();
+                let report = BatchReport::created(&self.path, after.len());
+                (
+                    report,
+                    Some(AppliedEdit {
+                        path,
+                        before: Vec::new(),
+                        after,
+                        spans: Vec::new(),
+                    }),
+                )
+            }
+            Err(error) => (BatchReport::create_failure(&self.path, error), None),
+        }
     }
 }
 

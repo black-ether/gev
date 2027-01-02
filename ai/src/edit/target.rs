@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::diagnostic::{file_refusal, refusal};
 
+mod create;
+pub(super) use create::CreateTarget;
+
 pub(super) struct Snapshot {
     requested: PathBuf,
     pub(super) path: PathBuf,
@@ -276,10 +279,7 @@ impl Snapshot {
         bytes: &[u8],
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<(), CommitError> {
-        let file = &mut stage.file;
-        write(file, bytes)
-            .and_then(|()| file.set_permissions(self.permissions.clone()))
-            .and_then(|()| file.flush())
+        stage.finalize(bytes, Some(self.permissions.clone()), write)
             .map_err(|error| self.commit_io("write staging file", error))
     }
 
@@ -584,6 +584,8 @@ pub(super) struct Stage {
     path: PathBuf,
     file: File,
     owned_name: bool,
+    #[cfg(unix)]
+    directory: Option<File>,
 }
 
 impl Stage {
@@ -599,14 +601,23 @@ impl Stage {
             // opens by other handles.
             options.share_mode(FILE_SHARE_DELETE);
         }
+        Self::create_with(parent, |path| options.open(path))
+    }
+
+    fn create_with(
+        parent: &Path,
+        mut open: impl FnMut(&Path) -> io::Result<File>,
+    ) -> io::Result<Self> {
         loop {
             let path = parent.join(format!(".gev-edit-{}.tmp", crate::temp::unique_suffix()));
-            match options.open(&path) {
+            match open(&path) {
                 Ok(file) => {
                     return Ok(Self {
                         path,
                         file,
                         owned_name: true,
+                        #[cfg(unix)]
+                        directory: None,
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -615,9 +626,31 @@ impl Stage {
         }
     }
 
+    fn finalize(
+        &mut self,
+        bytes: &[u8],
+        permissions: Option<Permissions>,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        write(&mut self.file, bytes)?;
+        if let Some(permissions) = permissions {
+            self.file.set_permissions(permissions)?;
+        }
+        self.file.flush()
+    }
+
     fn check_binding(&self) -> io::Result<()> {
         #[cfg(unix)]
-        let named_identity = {
+        let named_identity = if let Some(dir) = &self.directory {
+            let name = self.path.file_name().expect("a stage has a leaf name");
+            let stat = stat_at(dir, name)?;
+            if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(io::Error::other(
+                    "the staging name is no longer a regular file",
+                ));
+            }
+            (stat.st_dev as u64, stat.st_ino as u128)
+        } else {
             let metadata = fs::symlink_metadata(&self.path)?;
             if !metadata.is_file() {
                 return Err(io::Error::other(
@@ -659,17 +692,59 @@ impl Stage {
         if !std::mem::take(&mut self.owned_name) {
             return Ok(());
         }
-        match self.check_binding() {
-            Ok(()) => fs::remove_file(&self.path),
+        match self.check_binding().and_then(|()| self.unlink_owned_name()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+            result => result,
         }
+    }
+
+    fn unlink_owned_name(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = &self.directory {
+            use std::os::fd::AsRawFd as _;
+            let name = unix_name(self.path.file_name().expect("a stage has a leaf name"))?;
+            // SAFETY: the directory and NUL-terminated leaf are live.
+            return unix_result(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) });
+        }
+        fs::remove_file(&self.path)
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = self.cleanup();
+    }
+}
+
+#[cfg(unix)]
+fn unix_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(name.as_bytes()).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn unix_result(result: libc::c_int) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn stat_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd as _;
+    let name = unix_name(name)?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the directory, leaf and output buffer are valid for fstatat.
+    unsafe {
+        unix_result(libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        ))?;
+        Ok(stat.assume_init())
     }
 }
 
