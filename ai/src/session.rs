@@ -360,7 +360,8 @@ pub enum Outcome {
         execution_id: ExecutionId,
         snapshot: OutputSnapshot,
     },
-    /// A dispatched execution started; `command` is the display-safe command.
+    /// A dispatched execution started; `command` is the full display command
+    /// (the persisted record keeps its own scrubbed, bounded form).
     ExecutionStarted {
         execution_id: ExecutionId,
         command: String,

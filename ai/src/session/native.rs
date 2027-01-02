@@ -1362,6 +1362,7 @@ impl Session {
                     let snapshot = first_in_shell_segment
                         .then(|| Snapshot::capture(&self.worktree_dir()))
                         .flatten();
+                    let display_command = request.command.clone();
                     match self.start_execution(request, executor, Some(invocation)) {
                         Ok(description) => {
                             if first_in_shell_segment {
@@ -1375,7 +1376,7 @@ impl Session {
                                 .record_command(description.command.text.clone());
                             outcomes.push(Outcome::ExecutionStarted {
                                 execution_id: description.execution_id,
-                                command: description.command.text,
+                                command: display_command,
                             })
                         }
                         Err(reason) => {

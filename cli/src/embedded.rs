@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 pub(crate) mod interrupt;
 #[path = "embedded/live.rs"]
 pub(crate) mod live;
+#[path = "embedded/command_render.rs"]
+pub(crate) mod command_render;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "embedded/finish.rs"]
