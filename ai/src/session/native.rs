@@ -2336,6 +2336,13 @@ impl Session {
             .turn_config
             .clone()
             .expect("committed turn");
+        // The credential/route check comes before the round boundary, as it
+        // does in `send` and the textual-tool nudge: a refused follow-up must
+        // not consume a round, log a snapshot or report a status.
+        let key = match key {
+            Ok(key) => key,
+            Err(refusal) => return self.native_error(&mid_turn_refusal_text(refusal), outcomes),
+        };
         let outbound = match self.build_round_outbound(&cfg, self.advertised_tools, []) {
             Ok(outbound) => outbound,
             Err(refusal) => {
@@ -2361,13 +2368,8 @@ impl Session {
                     .expect("newest batch result remains in the outbound request"),
             })
             .collect();
-        match key {
-            Ok(key) => {
-                self.dispatch_with(key, outbound, &consumes, false);
-                PollEnd::Redispatched
-            }
-            Err(refusal) => self.native_error(&mid_turn_refusal_text(refusal), outcomes),
-        }
+        self.dispatch_with(key, outbound, &consumes, false);
+        PollEnd::Redispatched
     }
 
     fn emit_file_changes(

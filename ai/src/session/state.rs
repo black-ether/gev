@@ -495,6 +495,23 @@ fn rename_replace(temp: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+/// Sidecar holding only the session-wide round counter, written at each
+/// round increment. Resume takes the higher of it and `state.json`'s value.
+const ROUND_COUNTER_FILE: &str = "round.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedRoundCounter {
+    session_rounds: u64,
+}
+
+/// The durable round counter in `dir`, when one was written. A missing or
+/// unreadable sidecar is simply absent (state.json's value still applies).
+fn read_session_round(dir: &Path) -> Option<u64> {
+    let bytes = fs::read(dir.join(ROUND_COUNTER_FILE)).ok()?;
+    let counter: PersistedRoundCounter = serde_json::from_slice(&bytes).ok()?;
+    Some(counter.session_rounds)
+}
+
 fn atomic_write_json(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     crate::temp::create_dir_all_private(parent)?;
@@ -772,7 +789,7 @@ impl Session {
         session
             .active
             .restore(Duration::from_millis(state.active_ms));
-        session.session_round = state.session_rounds;
+        session.session_round = state.session_rounds.max(read_session_round(&dir).unwrap_or(0));
         session.last_answer = state.last_answer;
         session.last_turn_provider = state.last_provider;
         session.last_turn_model = state.last_model;
@@ -846,6 +863,26 @@ impl Session {
         self.job.run_state = Some(run_state.to_string());
         self.job.incomplete = incomplete;
         self.job.recording_error = recording_error;
+    }
+
+    /// Persist only the session-wide round counter, at the increment that
+    /// moves it. The full state is a turn-end/idle save (mid-turn state is
+    /// not consistent mid-send), so an interrupted or killed session recovers
+    /// its cadence from this small sidecar instead of repeating rounds and
+    /// replaying due snapshots on resume.
+    pub(crate) fn persist_session_round(&self) {
+        if !self.state_persistence {
+            return;
+        }
+        let Ok(dir) = self.session_base_dir() else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&PersistedRoundCounter {
+            session_rounds: self.session_round,
+        }) else {
+            return;
+        };
+        let _ = atomic_write_json(&dir.join(ROUND_COUNTER_FILE), &bytes);
     }
 
     fn save_state_at(&mut self, now: SystemTime) -> Result<PersistedState, String> {

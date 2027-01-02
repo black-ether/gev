@@ -2198,7 +2198,10 @@ fn concurrent_embedded_processes_publish_distinct_sessions_in_one_root() {
         assert!(identities.insert(start["session_id"].as_str().unwrap().to_owned()));
         assert!(dir.join("state.json").is_file());
         assert!(dir.join("meta.json").is_file());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        // The durable round counter, written at each round increment so an
+        // interrupted session cannot replay its cadence on resume.
+        assert!(dir.join("round.json").is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
     }
     assert_eq!(stub.dropped(), 0);
 }

@@ -1642,8 +1642,8 @@ impl Session {
             return SendOutcome::Refused(Refusal::ReplayRequiresReset);
         }
         let user = messages.into_iter().last().map(|last| Message::user(last.content));
-        let outbound = match self.build_round_outbound(&cfg, advertised, user.iter()) {
-            Ok(outbound) => outbound,
+        let (outbound, round_sample) = match self.build_round_outbound_deferred(&cfg, advertised, user.iter()) {
+            Ok(built) => built,
             Err(refusal) => return SendOutcome::Refused(refusal),
         };
         self.cap_warned = false;
@@ -1698,6 +1698,9 @@ impl Session {
                 self.layer1_applied(&cfg),
             );
         }
+        // The round boundary completes here, after the turn is committed: the
+        // transcript event carries this turn, not the previous one.
+        self.commit_round_status(round_sample);
         if !self.history.is_empty() {
             if let Some(previous) = self.last_turn_provider.as_deref() {
                 if previous != cfg.provider_name {
@@ -2336,11 +2339,13 @@ impl Session {
         Some(status)
     }
 
-    /// Complete a round boundary: count the round and, when a snapshot was
-    /// sampled for it, record it in the transcript and hand the same value to
-    /// the host.
+    /// Complete a round boundary: count the round (durably, so an
+    /// interruption before the next state save cannot repeat it) and, when a
+    /// snapshot was sampled for it, record it in the transcript and hand the
+    /// same value to the host.
     fn commit_round_status(&mut self, sample: Option<RoundStatus>) {
         self.session_round = self.session_round.saturating_add(1);
+        self.persist_session_round();
         let Some(status) = sample else {
             return;
         };
@@ -2350,27 +2355,39 @@ impl Session {
         self.pending_outcomes.push(Outcome::RoundStatus(status));
     }
 
+    /// Build one provider round's outbound request with its timing sample
+    /// installed but not yet committed: the caller commits it
+    /// (`commit_round_status`) once the turn it belongs to is committed, so
+    /// the transcript event carries that turn instead of the previous one.
+    fn build_round_outbound_deferred<'a>(
+        &mut self,
+        cfg: &AiConfig,
+        advertised: native::AdvertisedTools,
+        tail: impl IntoIterator<Item = &'a Message>,
+    ) -> Result<(native::Outbound, Option<RoundStatus>), Refusal> {
+        let sample = self.sample_round_status(cfg);
+        match self.build_outbound(cfg, advertised, tail, native::ProjectionMode::Normal) {
+            Ok(outbound) => Ok((outbound, sample)),
+            Err(refusal) => {
+                self.round_status = None;
+                Err(refusal)
+            }
+        }
+    }
+
     /// Build one provider round's outbound request together with its timing
     /// sample: the sample is installed for the build and committed only when
     /// the projection succeeds, so one round yields exactly one snapshot and
-    /// a refused one yields none.
+    /// a refused one yields none. Used where the turn is already committed.
     fn build_round_outbound<'a>(
         &mut self,
         cfg: &AiConfig,
         advertised: native::AdvertisedTools,
         tail: impl IntoIterator<Item = &'a Message>,
     ) -> Result<native::Outbound, Refusal> {
-        let sample = self.sample_round_status(cfg);
-        match self.build_outbound(cfg, advertised, tail, native::ProjectionMode::Normal) {
-            Ok(outbound) => {
-                self.commit_round_status(sample);
-                Ok(outbound)
-            }
-            Err(refusal) => {
-                self.round_status = None;
-                Err(refusal)
-            }
-        }
+        let (outbound, sample) = self.build_round_outbound_deferred(cfg, advertised, tail)?;
+        self.commit_round_status(sample);
+        Ok(outbound)
     }
 
     /// SE2a.3: refresh every tracked registry custody hold from the

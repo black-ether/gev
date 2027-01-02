@@ -5,9 +5,11 @@
 
 include!("support/se1_shell_harness.rs");
 
+use gev_ai::client::{
+    AuthMethod, CredentialEnvelope, CredentialError, CredentialStore, StoreError,
+};
 use gev_ai::session::round_status::RoundStatus;
 use gev_ai::session::state::read_state;
-use gev_ai::session::state::PersistedState;
 
 fn statuses(outcomes: &[Outcome]) -> Vec<RoundStatus> {
     outcomes
@@ -381,4 +383,153 @@ fn the_snapshot_is_recorded_in_the_transcript_event_stream() {
         "Active time: {}",
         gev_ai::session::round_status::compact_duration(sampled[0].active_ms.unwrap())
     )));
+}
+
+#[test]
+fn round_status_events_carry_the_turn_they_belong_to() {
+    let tmp = TempDir::new("status-turn-attr");
+    let stub = start_stub(vec![reply_one("first done"), reply_one("second done")]);
+    let mut cfg = config(&tmp, &stub.base_url, false);
+    with_active_time(&mut cfg, true, 1);
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        None,
+    );
+    for question in ["first", "second"] {
+        assert_eq!(send(&mut session, &cfg, question), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+    }
+    let rows = events(&logger);
+    let recorded = events_of(&rows, "round_status");
+    assert_eq!(recorded.len(), 2, "{rows:?}");
+    // The first turn's snapshot belongs to turn 1, not to the turn counter's
+    // previous value (0) or the next turn.
+    assert_eq!(recorded[0]["turn_id"], 1, "{:?}", recorded[0]);
+    assert_eq!(recorded[0]["round"], 1, "{:?}", recorded[0]);
+    assert_eq!(recorded[1]["turn_id"], 2, "{:?}", recorded[1]);
+    assert_eq!(recorded[1]["round"], 2, "{:?}", recorded[1]);
+}
+
+/// A store that answers only the first read: the follow-up round's
+/// credential resolution fails mid-turn.
+struct OneReadStore {
+    reads: AtomicUsize,
+    origin: String,
+}
+
+impl CredentialStore for OneReadStore {
+    fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
+        Err(StoreError::Unavailable)
+    }
+
+    fn get_credential(&self, _: &str) -> Result<CredentialEnvelope, CredentialError> {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        if read > 0 {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(CredentialEnvelope::new(self.origin.clone(), "sk-one-read").unwrap())
+    }
+}
+
+#[test]
+fn a_refused_follow_up_batch_consumes_no_round_and_reports_no_status() {
+    let tmp = TempDir::new("status-refused-batch");
+    let stub = start_stub(vec![
+        tool_reply(
+            &[native_call(0, "a", &shell_json("echo a", None, None))],
+            "",
+            (10, 2),
+        ),
+        reply_one("never dispatched"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.auth = AuthMethod::Stored;
+    cfg.credential = "stub-main".to_string();
+    with_active_time(&mut cfg, true, 1);
+    let logger = make_logger(&tmp);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(mock),
+    );
+    session.attach_store(Arc::new(OneReadStore {
+        reads: AtomicUsize::new(0),
+        origin: stub.base_url.clone(),
+    }));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    // Round 1 ran and reported its snapshot; the refused follow-up reported
+    // nothing, consumed no round and was never dispatched.
+    let sampled = statuses(&outcomes);
+    assert_eq!(sampled.len(), 1, "{outcomes:?}");
+    assert_eq!(sampled[0].round, 1);
+    assert_eq!(session.session_round(), 1);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::Notice(text) if text.contains("credential store became unavailable")
+    )), "{outcomes:?}");
+    let rows = events(&logger);
+    let recorded = events_of(&rows, "round_status");
+    assert_eq!(recorded.len(), 1, "{rows:?}");
+    assert_eq!(recorded[0]["round"], 1);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+}
+
+#[test]
+fn an_interrupted_session_does_not_replay_its_due_round_on_resume() {
+    let tmp = TempDir::new("status-interrupt");
+    let stub = start_stub(vec![
+        reply_one("first done"),
+        reply_one("second done"),
+        reply_one("third done"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, false);
+    with_active_time(&mut cfg, true, 1);
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        None,
+    );
+    session.enable_state_persistence();
+    assert_eq!(send(&mut session, &cfg, "first"), SendOutcome::Dispatched);
+    let first = statuses(&wait_turn_end(&mut session));
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].round, 1);
+
+    // Round 2 is due at the start of turn 2; the process dies mid-turn, so
+    // the full state (still turn 1's) is never rewritten.
+    assert_eq!(send(&mut session, &cfg, "second"), SendOutcome::Dispatched);
+    assert_eq!(session.session_round(), 2);
+    drop(session);
+    let saved = read_state(&logger.session_dir().join("state.json")).unwrap();
+    assert_eq!(saved.session_rounds, 1, "the full state stays at turn 1's save");
+
+    // Resume: the durable counter keeps the cadence, so the next round is 3
+    // and the interrupted round 2 is not reported again.
+    let mut resumed = Session::resume(logger.session_dir()).unwrap();
+    assert_eq!(resumed.session_round(), 2);
+    resumed.set_config(cfg.clone());
+    resumed
+        .attach_exec_scope(scope(&tmp, shell_file(&tmp)))
+        .unwrap();
+    assert_eq!(send(&mut resumed, &cfg, "third"), SendOutcome::Dispatched);
+    let third = statuses(&wait_turn_end(&mut resumed));
+    assert_eq!(third.len(), 1, "{third:?}");
+    assert_eq!(third[0].round, 3, "round 2 is not replayed on resume");
+    // The interrupted session's transcript keeps its two snapshots; the
+    // resumed session carries no logger of its own until a host attaches one.
+    let rows = events(&logger);
+    let rounds: Vec<u64> = events_of(&rows, "round_status")
+        .iter()
+        .map(|row| row["round"].as_u64().unwrap())
+        .collect();
+    assert_eq!(rounds, vec![1, 2], "{rows:?}");
 }
