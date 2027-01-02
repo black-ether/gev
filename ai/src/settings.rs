@@ -184,7 +184,7 @@ static REGISTRY: &[SettingDef] = &[
     },
     SettingDef {
         key: "schedule_tool",
-        label: "Schedule sounds",
+        label: "Schedule Tool",
         group: Group::Shell,
         kind: Kind::Bool,
         scope: Scope::Profile,
