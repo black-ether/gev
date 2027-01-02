@@ -1,8 +1,8 @@
 Agent: Pi
 Start time: 2027-01-02 10:08:20 +0800
-End time:
+End time: 2027-01-02 10:15:00 +0800
 
-- Outcome:
+- Outcome: Fixed the trim alias evaluation bugs. Note aliases are now `trim_1`, `trim_2`, ... and skip any candidate already used as a real call ID in the session or pending batch. Resolution no longer rebinds summaries that name a known non-pending alias or real ID onto the sole pending result; inference still covers only missing/unrecognized IDs when exactly one result is pending. Empty and `...` placeholder summaries are rejected without saving or replacing output. Implementation commit `8c576f5`; all required Windows-native suites pass.
 
 ## Requirements checklist
 
