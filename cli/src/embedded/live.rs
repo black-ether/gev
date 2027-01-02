@@ -128,6 +128,19 @@ fn plural(count: u64, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
+/// One compaction for every duration the summary prints: tenths under a
+/// minute, then minutes and hours, so a long session total stays readable.
+fn compact_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    if secs < 3600 {
+        return format!("{}m {}s", secs / 60, secs % 60);
+    }
+    format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+}
+
 fn paint(style: Style, body: String) -> String {
     match style {
         Style::Ansi => format!("{GRAY}{body}{RESET}"),
@@ -448,10 +461,18 @@ impl TurnDisplay {
 
             let mut header = vec![
                 format!("{} | {}", self.provider, self.model),
-                format!("{:.1}s", summary.duration_ms as f64 / 1000.0),
-                plural(summary.requests, "round", "rounds"),
-                plural(summary.tool_calls, "tool call", "tool calls"),
+                compact_duration(summary.duration_ms),
             ];
+            // The session total is cumulative active time, not wall clock:
+            // it spans every turn the session kept and survives resumes.
+            if summary.session_active_ms > 0 {
+                header.push(format!(
+                    "session {}",
+                    compact_duration(summary.session_active_ms)
+                ));
+            }
+            header.push(plural(summary.requests, "round", "rounds"));
+            header.push(plural(summary.tool_calls, "tool call", "tool calls"));
             if summary.tool_failures > 0 {
                 header.push(format!("{} failed", summary.tool_failures));
             }
@@ -2455,8 +2476,20 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 52_300,
+            session_active_ms: 91_400,
             context_note: None,
         }
+    }
+
+    #[test]
+    fn compact_duration_reads_tenths_then_minutes_and_hours() {
+        assert_eq!(compact_duration(0), "0.0s");
+        assert_eq!(compact_duration(1_250), "1.2s");
+        assert_eq!(compact_duration(59_940), "59.9s");
+        assert_eq!(compact_duration(60_000), "1m 0s");
+        assert_eq!(compact_duration(91_400), "1m 31s");
+        assert_eq!(compact_duration(3_600_000), "1h 0m");
+        assert_eq!(compact_duration(7_320_000), "2h 2m");
     }
 
     #[test]
@@ -2534,7 +2567,7 @@ mod tests {
             vec![
                 "",
                 "TURN SUMMARY",
-                "DeepSeek | DeepSeek-V4.1-Flash-1214 · 52.3s · 4 rounds · 3 tool calls · 1 failed",
+                "DeepSeek | DeepSeek-V4.1-Flash-1214 · 52.3s · session 1m 31s · 4 rounds · 3 tool calls · 1 failed",
                 "input 159k · fresh 31k · cache read 128k (81% hit) · output 2.9k (reasoning 1.1k) · $0.0123",
                 "context peak 96k / 1.0M (9.6%) · trimmed 2 outputs · 412 KB dropped",
                 "files 1 modified · +12 −3",
@@ -2569,6 +2602,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 1_250,
+            session_active_ms: 0,
             context_note: None,
         };
         let display = TurnDisplay::new("Provider", "model", None);
@@ -2637,6 +2671,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 4_000,
+            session_active_ms: 4_000,
             context_note: None,
         };
         let lines = TurnDisplay::new("Provider", "model", None)

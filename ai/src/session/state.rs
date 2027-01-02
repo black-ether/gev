@@ -63,6 +63,11 @@ pub struct PersistedState {
     pub last_active: String,
     pub turns: u64,
     pub rounds: u64,
+    /// The session's cumulative active time in whole milliseconds. Stored as
+    /// the accumulated duration only: the monotonic clock reference behind
+    /// it is process-local and never persisted.
+    #[serde(default)]
+    pub active_ms: u64,
     pub history: Vec<PersistedMessage>,
     pub segment_tracker: PersistedSegmentTracker,
     pub trim_tracker: PersistedTrimTracker,
@@ -755,6 +760,12 @@ impl Session {
         session.segments = segments;
         session.tool_trims = tool_trims;
         session.last_turn_summary = state.last_turn_summary;
+        // The accumulated active duration survives the closed window; the
+        // resumed session itself starts idle, so the resumed gap is never
+        // counted.
+        session
+            .active
+            .restore(Duration::from_millis(state.active_ms));
         session.last_answer = state.last_answer;
         session.last_turn_provider = state.last_provider;
         session.last_turn_model = state.last_model;
@@ -798,6 +809,7 @@ impl Session {
             last_active: crate::ailog::rfc3339_utc(now),
             turns: self.turn_seq,
             rounds,
+            active_ms: self.active_ms(),
             history,
             segment_tracker: segment_snapshot,
             trim_tracker: self.tool_trims.persisted_snapshot(),
@@ -897,6 +909,9 @@ mod tests {
         session.enable_state_persistence();
         session.title = Some("Persistent state fixture".into());
         session.turn_seq = 7;
+        // Accumulated active time from earlier turns; the resume restores the
+        // duration itself, never a clock reference.
+        session.active.restore(Duration::from_millis(4_200));
         session.last_turn_provider = Some("Stub".into());
         session.last_turn_model = Some("stub/model".into());
         session.last_answer = Some("The final answer.".into());
@@ -916,6 +931,7 @@ mod tests {
             trim_segments: 1,
             trim_bytes: 42,
             duration_ms: 987,
+            session_active_ms: 5_400,
             context_note: None,
         });
 
@@ -1110,6 +1126,7 @@ mod tests {
         assert_eq!(loaded.title.as_deref(), session.title());
         assert_eq!(loaded.turns, 7);
         assert_eq!(loaded.rounds, 7);
+        assert_eq!(loaded.active_ms, 4_200);
         assert_eq!(loaded.last_answer.as_deref(), Some("The final answer."));
         assert_eq!(loaded.last_provider.as_deref(), Some("Stub"));
         assert_eq!(loaded.last_model.as_deref(), Some("stub/model"));
@@ -1385,6 +1402,7 @@ mod tests {
             trim_segments: 1,
             trim_bytes: 9,
             duration_ms: 55,
+            session_active_ms: 5_400,
             context_note: None,
         });
 
@@ -1546,6 +1564,12 @@ mod tests {
         assert_eq!(resumed.last_answer, saved.last_answer);
         assert_eq!(resumed.last_turn_summary, saved.last_turn_summary);
         assert_eq!(resumed.last_turn_provider, saved.last_provider);
+        // Active time resumes from the persisted duration and does not count
+        // the closed-to-resumed gap: a resumed session starts idle.
+        assert_eq!(resumed.active_ms(), saved.active_ms);
+        let restored = resumed.active_ms();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(resumed.active_ms(), restored);
         assert_eq!(resumed.last_turn_model, saved.last_model);
         assert_eq!(resumed.last_profile(), Some("quiet"));
         assert_eq!(crate::ailog::rfc3339_utc(resumed.started_at), saved.created);
@@ -1991,6 +2015,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 123,
+            session_active_ms: 123,
             context_note: None,
         };
         session.history = vec![

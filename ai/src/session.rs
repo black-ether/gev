@@ -293,6 +293,12 @@ pub struct TurnSummary {
     pub trim_bytes: u64,
     /// Wall-clock time from the turn's first request to its completion.
     pub duration_ms: u64,
+    /// The session's cumulative active time at this turn's completion
+    /// (`Session::active_ms`): this turn plus every earlier active window
+    /// the session kept, including time restored by a resume. Zero when the
+    /// host has no active-time figure to show.
+    #[serde(default)]
+    pub session_active_ms: u64,
     /// One-time context-window detection note for this turn's stats line
     /// (failure/absent report only; success produces no note).
     #[serde(default)]
@@ -641,6 +647,54 @@ struct PendingContextDetection {
     rx: Receiver<Result<u64, String>>,
 }
 
+/// One session's cumulative active time: a single monotonic window, opened
+/// when a turn commits work and closed when that turn ends, over an
+/// accumulated duration that outlives turns, interruptions and resumes.
+///
+/// Because the window is wall-clock (monotonic) rather than a sum of
+/// activity durations, parallel tool executions are counted once, and
+/// provider thinking, tool waiting, inter-round processing, context
+/// management and automatic retries are all covered by the one window. The
+/// accumulated total is what a resume restores — never `running_since`,
+/// which is a process-local clock reference.
+#[derive(Debug, Default, Clone)]
+struct ActiveClock {
+    accumulated: Duration,
+    running_since: Option<Instant>,
+}
+
+impl ActiveClock {
+    /// Open the active window. Already open means already counting.
+    fn start(&mut self) {
+        if self.running_since.is_none() {
+            self.running_since = Some(Instant::now());
+        }
+    }
+
+    /// Close the active window, banking the elapsed time. Closed means the
+    /// session is idle, waiting on the user, interrupted or closed.
+    fn stop(&mut self) {
+        if let Some(since) = self.running_since.take() {
+            self.accumulated += since.elapsed();
+        }
+    }
+
+    /// Banked time plus the open window, if one is running.
+    fn elapsed(&self) -> Duration {
+        self.accumulated
+            + self
+                .running_since
+                .map(|since| since.elapsed())
+                .unwrap_or(Duration::ZERO)
+    }
+
+    /// Restore a persisted accumulated duration. A fresh session starts
+    /// idle, so the restored total only grows with the next turn.
+    fn restore(&mut self, accumulated: Duration) {
+        self.accumulated = accumulated;
+    }
+}
+
 pub struct Session {
     /// The session identity (PG3): minted at
     /// construction — or supplied by a host that must
@@ -900,6 +954,8 @@ pub struct Session {
     turn_summary: TurnSummary,
     turn_summary_started: Option<Instant>,
     turn_summary_active: bool,
+    /// The session's one active-time counter (see `ActiveClock`).
+    active: ActiveClock,
 }
 
 impl Default for Session {
@@ -1025,6 +1081,7 @@ impl Session {
             turn_summary: TurnSummary::default(),
             turn_summary_started: None,
             turn_summary_active: false,
+            active: ActiveClock::default(),
         }
     }
 
@@ -1037,6 +1094,25 @@ impl Session {
     /// The last committed final answer text, when one exists.
     pub fn last_answer(&self) -> Option<&str> {
         self.last_answer.as_deref()
+    }
+
+    /// The session's cumulative active time: provider requests, model
+    /// thinking and responses, tool execution and waiting, inter-round
+    /// processing, context management and automatic retries — measured as
+    /// elapsed active windows, so parallel activity is counted once. Idle
+    /// time between turns, waiting for user input, interrupted or paused
+    /// turns, the gap between closing and resuming, and detached scheduled
+    /// jobs are excluded.
+    pub fn active_time(&self) -> Duration {
+        self.active.elapsed()
+    }
+
+    /// `active_time` in whole milliseconds, the value persisted and shown.
+    pub fn active_ms(&self) -> u64 {
+        self.active
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
     }
 
     /// The last completed turn's summary, when one exists.
@@ -1566,6 +1642,10 @@ impl Session {
         self.turn_seq = committed;
         self.active_turn = Some(self.turn_seq);
         self.begin_turn_summary();
+        // The turn is committed work: the session's active window opens here
+        // and closes when the turn ends (answered, failed, cancelled or
+        // reset).
+        self.active.start();
         // The title is established once, from the first
         // accepted question (not a refused or cap-warned
         // submission, which returned above). It is logged
@@ -1740,6 +1820,7 @@ impl Session {
             .turn_summary_started
             .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
             .unwrap_or(0);
+        summary.session_active_ms = self.active_ms();
         summary
     }
 
@@ -2450,6 +2531,7 @@ impl Session {
     }
 
     fn close_turn_cancelled(&mut self) {
+        self.active.stop();
         self.cancel_native_batch();
         self.tool_trims.fail_dispatch();
         self.active_turn = None;
@@ -3434,6 +3516,7 @@ impl Session {
     }
 
     fn finish_turn(&mut self, outcomes: &mut Vec<Outcome>) {
+        self.active.stop();
         self.cancel = None;
         self.tool_trims.fail_dispatch();
         self.turn_config = None;
@@ -4175,5 +4258,7 @@ mod trim_tests {
 
 #[cfg(all(test, feature = "test-support"))]
 mod recording_tests;
+#[cfg(test)]
+mod active_tests;
 #[cfg(test)]
 mod detection_tests;
