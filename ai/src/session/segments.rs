@@ -105,7 +105,7 @@ impl SegmentPolicy {
 
 /// The solicitation note, appended verbatim as its own trailing user
 /// message in the outbound projection of an armed request.
-pub const SOLICITATION_NOTE: &str = "[gev harness note, not from the user] Continue your task as normal. At the end of this reply, add a checkpoint of 1–2 short sentences: progress so far—what has been done or learned, and what you'll do next. Use this format:\ncheckpoint\n<your 1–2 sentences>";
+pub const SOLICITATION_NOTE: &str = "[GEV: PROGRESS UPDATE REQUIRED]\n\nBefore your next tool call or final answer, emit\nthe following in your visible response text:\n\ncheckpoint\n<Progress so far. Next action.>\n\nUse 1–2 short sentences. Then continue working immediately.";
 
 pub(crate) const MARKER: &str = "checkpoint";
 
