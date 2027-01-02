@@ -312,7 +312,7 @@ pub(crate) fn trim_note_for(outputs: &[&str]) -> String {
         "[system note] Long tool results above — replace ... in each block with a short summary:",
     );
     for (index, text) in outputs.iter().enumerate() {
-        let alias = format!("call_{}", index + 1);
+        let alias = format!("trim_{}", index + 1);
         let mut lines: Vec<&str> = text
             .split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line))

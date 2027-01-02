@@ -14,7 +14,7 @@ pub use file_tracking::{
 pub use crate::usage::UsageSums;
 mod observation;
 pub use observation::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1925,26 +1925,29 @@ impl Session {
             return;
         }
         let parsed = tool_trims::parse_response(text);
+        let mut known_results: HashSet<String> = self.known_call_ids();
+        known_results.extend(batch.aliases.keys().cloned());
+        known_results.extend(batch.aliases.values().cloned());
         let mut grouped: HashMap<String, Vec<&tool_trims::Block>> = HashMap::new();
-        let mut unmatched: Vec<&tool_trims::Block> = Vec::new();
+        let mut inferable: Vec<&tool_trims::Block> = Vec::new();
         for block in &parsed.blocks {
-            let resolved = if pending.iter().any(|id| id == &block.call_id) {
-                Some(block.call_id.clone())
+            if pending.iter().any(|id| id == &block.call_id) {
+                grouped.entry(block.call_id.clone()).or_default().push(block);
             } else if let Some(real) = batch.aliases.get(&block.call_id) {
-                pending
-                    .iter()
-                    .any(|id| id == real)
-                    .then(|| real.clone())
+                if pending.iter().any(|id| id == real) {
+                    grouped.entry(real.clone()).or_default().push(block);
+                }
+                // A known alias for a non-pending result must never be
+                // rebound to the sole pending result.
+            } else if !block.call_id.is_empty() && known_results.contains(&block.call_id) {
+                // A known result ID that is not pending must never be
+                // rebound to the sole pending result.
             } else {
-                None
-            };
-            match resolved {
-                Some(call_id) => grouped.entry(call_id).or_default().push(block),
-                None => unmatched.push(block),
+                inferable.push(block);
             }
         }
-        if pending.len() == 1 && !grouped.contains_key(&pending[0]) && !unmatched.is_empty() {
-            grouped.insert(pending[0].clone(), unmatched);
+        if pending.len() == 1 && !grouped.contains_key(&pending[0]) && !inferable.is_empty() {
+            grouped.insert(pending[0].clone(), inferable);
         }
         let pending_count = pending.len();
         let mut consumed_spans: Vec<std::ops::Range<usize>> = Vec::new();
@@ -4064,6 +4067,59 @@ mod trim_tests {
             Some(&tool_trims::State::Declined)
         );
         assert!(!logger.session_dir().join("trimmed-results").exists());
+    }
+
+    #[test]
+    fn known_non_pending_alias_or_id_never_summarizes_sole_pending_result() {
+        for (tag, block_call) in [("alias", "trim_1"), ("real", "call_other")] {
+            let tmp = TestDir::new(&format!("trim-known-other-{tag}"));
+            let logger = AiLogger::create(&tmp.path().join("logs")).unwrap();
+            let mut session = Session::new();
+            let mut cfg = AiConfig::default();
+            cfg.intelligent_tool_result_trim_threshold_bytes = 16;
+            session.set_config(cfg.clone());
+            session.attach_logger(logger.clone()).unwrap();
+            session.turn_config = Some(cfg);
+            session.active_turn = Some(1);
+            session.turn_seq = 1;
+            let long_text = (1..=100)
+                .map(|n| format!("line {n:03} {}", "x".repeat(70)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let result = |call_id: &str| ToolResult {
+                provider_call_id: call_id.to_string(),
+                invocation_id: InvocationId(1),
+                status: ToolStatus::Succeeded,
+                error: None::<ToolResultError>,
+                bounded_text: long_text.clone(),
+                artifact: None,
+            };
+            session.history.push(Message::tool_results(vec![
+                result("call_other"),
+                result("call_real"),
+            ]));
+            session.tool_trims.mark_pending("call_real");
+            session.tool_trims.begin_dispatch(
+                vec!["call_real".to_string()],
+                vec![("trim_1".to_string(), "call_other".to_string())],
+            );
+            let mut outcomes = Vec::new();
+            session.resolve_tool_result_trims(
+                &format!("<tool_result_sum call=\"{block_call}\">Wrong summary.</tool_result_sum>"),
+                None,
+                &mut outcomes,
+            );
+            assert!(outcomes.is_empty(), "{tag}: {outcomes:?}");
+            assert_eq!(
+                session.tool_trims.state("call_real"),
+                Some(&tool_trims::State::Declined),
+                "{tag}"
+            );
+            assert!(
+                !logger.session_dir().join("trimmed-results").exists(),
+                "{tag}: summary must not replace the pending result"
+            );
+        }
     }
 
     #[test]

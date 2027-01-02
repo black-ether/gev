@@ -62,7 +62,7 @@ fn long_tool_result_first_presentation_then_summary_replacement_and_saved_full_o
             (10, 2),
         ),
         reply_one_usage(
-            "<tool_result_sum call=call_1>One parser test failed.</tool_result_sum>\nDone.",
+            "<tool_result_sum call=trim_1>One parser test failed.</tool_result_sum>\nDone.",
             10,
         ),
         reply_one_usage("later answer", 10),
@@ -168,13 +168,13 @@ fn long_tool_result_first_presentation_then_summary_replacement_and_saved_full_o
             _ => None,
         })
         .expect("raw canonical assistant text remains");
-    assert!(raw_assistant.contains("<tool_result_sum call=call_1>One parser test failed.</tool_result_sum>"));
+    assert!(raw_assistant.contains("<tool_result_sum call=trim_1>One parser test failed.</tool_result_sum>"));
     let raw_payload = std::fs::read_to_string(
         logger.session_dir().join("payloads").join("t1-r2-response.json"),
     )
     .unwrap();
     assert!(
-        raw_payload.contains("<tool_result_sum call=call_1>One parser test failed.</tool_result_sum>"),
+        raw_payload.contains("<tool_result_sum call=trim_1>One parser test failed.</tool_result_sum>"),
         "{raw_payload}"
     );
     let rows = events(&logger);
@@ -371,7 +371,7 @@ fn tool_result_trim_keep_attribute_is_ignored_and_summary_used() {
             ),
             reply_one_usage(
                 &format!(
-                    "<tool_result_sum call=\"call_1\" {keep_attr}>Summary lines.</tool_result_sum>\nDone."
+                    "<tool_result_sum call=\"trim_1\" {keep_attr}>Summary lines.</tool_result_sum>\nDone."
                 ),
                 10,
             ),
@@ -543,7 +543,7 @@ fn tool_result_trim_multi_result_aliases_map_to_real_ids_and_ignore_keep() {
             (10, 2),
         ),
         reply_one_usage(
-            "<tool_result_sum call=\"call_1\" keep=\"1-2\">First summary.</tool_result_sum>\n<tool_result_sum call=call_2>Second summary.</tool_result_sum>\nDone.",
+            "<tool_result_sum call=\"trim_1\" keep=\"1-2\">First summary.</tool_result_sum>\n<tool_result_sum call=trim_2>Second summary.</tool_result_sum>\nDone.",
             10,
         ),
         reply_one_usage("later answer", 10),
@@ -585,9 +585,57 @@ fn tool_result_trim_multi_result_aliases_map_to_real_ids_and_ignore_keep() {
 }
 
 #[test]
+fn tool_result_trim_sequential_ids_use_trim_aliases_without_collision() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("trim-alias-sequential");
+    let output = numbered_trim_output(100);
+    let script = vec![
+        tool_reply(
+            &[
+                native_call(0, "call_2", r#"{"command":"echo two"}"#),
+                native_call(1, "call_3", r#"{"command":"echo three"}"#),
+            ],
+            "",
+            (10, 2),
+        ),
+        reply_one_usage(
+            "<tool_result_sum call=\"trim_1\">First summary.</tool_result_sum>\n<tool_result_sum call=\"trim_2\">Second summary.</tool_result_sum>\nDone.",
+            10,
+        ),
+        reply_one_usage("later answer", 10),
+    ];
+    let (cfg, stub, _logger, _mock, mut session) = start_trim_session(
+        &tmp,
+        script,
+        &[output.clone(), output.clone()],
+        |_| {},
+    );
+    assert_eq!(send(&mut session, &cfg, "run sequential"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    let mut trims = trim_outcomes_of(&outcomes);
+    trims.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(trims.len(), 2, "{outcomes:?}");
+    assert_eq!(trims[0].0, "call_2");
+    assert_eq!(trims[0].2, "First summary.");
+    assert_eq!(trims[1].0, "call_3");
+    assert_eq!(trims[1].2, "Second summary.");
+    assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    let notes = trim_notes_of(&bodies[1]);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("trim_1 (") && notes[0].contains("call=\"trim_1\""), "{}", notes[0]);
+    assert!(notes[0].contains("trim_2 (") && notes[0].contains("call=\"trim_2\""), "{}", notes[0]);
+    let tools = tool_messages(&bodies[2]);
+    assert_eq!(tools.len(), 2);
+    assert!(tools[0].starts_with("[tool result: call_2]\nFirst summary.\nFull output: "), "{}", tools[0]);
+    assert!(tools[1].starts_with("[tool result: call_3]\nSecond summary.\nFull output: "), "{}", tools[1]);
+}
+
+#[test]
 fn tool_result_trim_single_pending_infers_alias_and_accepts_real_id() {
     for (tag, call_attr, expected_summary) in [
-        ("alias", "call=\"call_1\"", "Alias summary."),
+        ("alias", "call=\"trim_1\"", "Alias summary."),
         ("real", "call=\"call_real\"", "Real id summary."),
         ("wrong", "call=\"call_999\"", "Inferred summary."),
         ("unquoted", "call=unknown", "Unquoted summary."),
@@ -631,6 +679,42 @@ fn tool_result_trim_single_pending_infers_alias_and_accepts_real_id() {
             tool.starts_with(&format!("[tool result: call_real]\n{expected_summary}\nFull output: ")),
             "{tag}: {tool}"
         );
+    }
+}
+
+#[test]
+fn tool_result_trim_placeholder_or_empty_summary_is_rejected_and_full_output_stays() {
+    for (tag, body) in [
+        ("placeholder", "<tool_result_sum call=\"call_ph\">...</tool_result_sum>"),
+        ("empty", "<tool_result_sum call=\"call_ph\">   </tool_result_sum>"),
+    ] {
+        let _guard = lock_unpoisoned(&ENV_LOCK);
+        let tmp = TempDir::new(&format!("trim-reject-{tag}"));
+        let output = numbered_trim_output(100);
+        let script = vec![
+            tool_reply(
+                &[native_call(0, "call_ph", r#"{"command":"echo reject"}"#)],
+                "",
+                (10, 2),
+            ),
+            reply_one_usage(&format!("{body}\nDone."), 10),
+            reply_one_usage("later answer", 10),
+        ];
+        let (cfg, stub, logger, _mock, mut session) =
+            start_trim_session(&tmp, script, std::slice::from_ref(&output), |_| {});
+        assert_eq!(send(&mut session, &cfg, "run reject"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(trim_outcomes_of(&outcomes).is_empty(), "{tag}: {outcomes:?}");
+        assert!(
+            !logger.session_dir().join("trimmed-results").exists(),
+            "{tag}: rejected summary must not save or replace"
+        );
+        let canonical = canonical_tool_output(&session);
+        assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert!(trim_notes_of(&bodies[2]).is_empty(), "{tag}");
+        assert_eq!(tool_messages(&bodies[2])[0], canonical, "{tag}");
     }
 }
 

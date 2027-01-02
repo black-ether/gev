@@ -671,6 +671,31 @@ impl Session {
         )
     }
 
+    pub(super) fn known_call_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for message in &self.history {
+            match message {
+                Message::Assistant { calls, .. } => {
+                    for call in calls {
+                        ids.insert(call.provider_call_id.clone());
+                    }
+                }
+                Message::ToolResults(results) => {
+                    for result in results {
+                        ids.insert(result.provider_call_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(batch) = &self.pending_batch {
+            for call in batch.calls() {
+                ids.insert(call.provider_call_id.clone());
+            }
+        }
+        ids
+    }
+
     fn trim_candidates(
         &self,
         policy: &segments::SegmentPolicy,
@@ -699,6 +724,7 @@ impl Session {
                         );
                         noted_order.push(tool_trims::NotedResult {
                             call_id: call_id.clone(),
+                            alias: String::new(),
                             bytes: result.bounded_text.len(),
                             lines: tool_trims::output_lines(&result.bounded_text).len(),
                         });
@@ -706,6 +732,8 @@ impl Session {
                 }
             }
         }
+        let reserved = self.known_call_ids();
+        tool_trims::assign_aliases(&mut noted_order, &reserved);
         (expected, noted_order)
     }
 

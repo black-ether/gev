@@ -1584,8 +1584,8 @@ mod tests {
         assert!(joined.contains(&dir.join("trimmed-results").join("call_trimmed.txt").display().to_string()));
         assert!(joined.contains("[tool result: call_pending]\n"));
         assert!(joined.contains(super::super::segments::SOLICITATION_NOTE));
-        assert!(joined.contains("call_1 ("));
-        assert!(joined.contains("<tool_result_sum call=\"call_1\">...</tool_result_sum>"));
+        assert!(joined.contains("trim_1 ("));
+        assert!(joined.contains("<tool_result_sum call=\"trim_1\">...</tool_result_sum>"));
         assert!(!joined.contains("CONSUMED_BLOCK_MARKER"));
     }
 

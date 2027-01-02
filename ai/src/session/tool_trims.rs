@@ -5,7 +5,7 @@
 //! parses the model's summary blocks, saves full outputs before replacement,
 //! and strips consumed blocks from later projections.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ops::Range;
@@ -46,6 +46,7 @@ pub(crate) struct ParsedResponse {
 #[derive(Clone, Debug)]
 pub(crate) struct NotedResult {
     pub call_id: String,
+    pub alias: String,
     pub bytes: usize,
     pub lines: usize,
 }
@@ -323,11 +324,24 @@ pub(crate) fn output_lines(text: &str) -> Vec<&str> {
     lines
 }
 
+pub(crate) fn assign_aliases(noted: &mut [NotedResult], reserved: &HashSet<String>) {
+    let mut ordinal = 1usize;
+    for entry in noted {
+        loop {
+            let alias = format!("trim_{ordinal}");
+            ordinal += 1;
+            if !reserved.contains(&alias) {
+                entry.alias = alias;
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn aliases_from_noted(noted: &[NotedResult]) -> Vec<(String, String)> {
     noted
         .iter()
-        .enumerate()
-        .map(|(index, entry)| (format!("call_{}", index + 1), entry.call_id.clone()))
+        .map(|entry| (entry.alias.clone(), entry.call_id.clone()))
         .collect()
 }
 
@@ -346,8 +360,8 @@ pub(crate) fn solicitation_note(noted: &[NotedResult]) -> String {
     let mut out = String::from(
         "[system note] Long tool results above — replace ... in each block with a short summary:",
     );
-    for (index, entry) in noted.iter().enumerate() {
-        let alias = format!("call_{}", index + 1);
+    for entry in noted {
+        let alias = &entry.alias;
         out.push_str(&format!(
             "\n{alias} ({}, {} lines): <tool_result_sum call=\"{alias}\">...</tool_result_sum>",
             format_size(entry.bytes),
@@ -503,7 +517,7 @@ pub(crate) fn parse_response(text: &str) -> ParsedResponse {
         let span_end = close_start + CLOSE.len();
         let call_id = attrs.get("call").cloned().unwrap_or_default();
         let summary = text[body_start..close_start].trim().to_string();
-        let valid = !summary.is_empty();
+        let valid = !summary.is_empty() && summary != "...";
         parsed.blocks.push(Block {
             span: start..span_end,
             call_id,
@@ -684,27 +698,39 @@ mod tests {
 
     #[test]
     fn solicitation_note_lists_aliases_sizes_lines_and_prefilled_templates() {
-        let noted = vec![
+        let mut noted = vec![
             NotedResult {
                 call_id: "provider_a".to_string(),
+                alias: String::new(),
                 bytes: 42 * 1024,
                 lines: 900,
             },
             NotedResult {
                 call_id: "provider_b".to_string(),
+                alias: String::new(),
                 bytes: 9_000,
                 lines: 120,
             },
         ];
+        assign_aliases(&mut noted, &HashSet::new());
         let note = solicitation_note(&noted);
-        assert!(note.contains("call_1 (42KB, 900 lines): <tool_result_sum call=\"call_1\">...</tool_result_sum>"), "{note}");
-        assert!(note.contains("call_2 (9KB, 120 lines): <tool_result_sum call=\"call_2\">...</tool_result_sum>"), "{note}");
+        assert!(note.contains("trim_1 (42KB, 900 lines): <tool_result_sum call=\"trim_1\">...</tool_result_sum>"), "{note}");
+        assert!(note.contains("trim_2 (9KB, 120 lines): <tool_result_sum call=\"trim_2\">...</tool_result_sum>"), "{note}");
         assert!(!note.contains("keep=\"line ranges\""));
         assert_eq!(
             aliases_from_noted(&noted),
             vec![
-                ("call_1".to_string(), "provider_a".to_string()),
-                ("call_2".to_string(), "provider_b".to_string())
+                ("trim_1".to_string(), "provider_a".to_string()),
+                ("trim_2".to_string(), "provider_b".to_string())
+            ]
+        );
+        let reserved: HashSet<String> = ["trim_1".to_string()].into_iter().collect();
+        assign_aliases(&mut noted, &reserved);
+        assert_eq!(
+            aliases_from_noted(&noted),
+            vec![
+                ("trim_2".to_string(), "provider_a".to_string()),
+                ("trim_3".to_string(), "provider_b".to_string())
             ]
         );
         assert_eq!(solicitation_note(&[]), "");
@@ -722,6 +748,8 @@ mod tests {
         assert_eq!(parsed.blocks[1].summary, "Two.");
         assert!(parsed.standalone_keep_all.is_some());
         assert!(!parse_response("<tool_result_sum call=\"c\">   </tool_result_sum>").blocks[0]
+            .valid);
+        assert!(!parse_response("<tool_result_sum call=\"c\">...</tool_result_sum>").blocks[0]
             .valid);
         assert_eq!(
             parse_response("<tool_result_sum>No call attr.</tool_result_sum>").blocks[0]
