@@ -32,7 +32,7 @@ fn boundary(text: &str, offset: usize) -> bool {
     offset == 0 || text.as_bytes()[offset - 1] == b'\n'
 }
 
-fn normalized(line: &str) -> (&str, bool) {
+pub(super) fn normalized(line: &str) -> (&str, bool) {
     if let Some(content) = line.strip_suffix('\n') {
         (content.strip_suffix('\r').unwrap_or(content), true)
     } else {

@@ -758,7 +758,7 @@ fn prefix(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
-fn escaped(text: &str, limit: usize) -> String {
+pub(super) fn escaped(text: &str, limit: usize) -> String {
     let mut output = String::from("\"");
     for ch in text.chars() {
         let escaped = ch.escape_debug();

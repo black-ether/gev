@@ -17,6 +17,14 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn read(path: &str, base: Option<&Path>) -> Result<Self, String> {
+        Self::read_with_access(path, base, true)
+    }
+
+    pub(super) fn read_for_inspect(path: &str, base: Option<&Path>) -> Result<Self, String> {
+        Self::read_with_access(path, base, false)
+    }
+
+    fn read_with_access(path: &str, base: Option<&Path>, writable: bool) -> Result<Self, String> {
         let requested = resolve(Path::new(path), base)?;
         let path = fs::canonicalize(&requested)
             .map_err(|error| io_refusal(&requested, "resolve target", error))?;
@@ -34,14 +42,16 @@ impl Snapshot {
                 "The target must be a regular file.",
             ));
         }
-        if metadata.permissions().readonly() {
+        if writable && metadata.permissions().readonly() {
             return Err(file_refusal(&requested, "The target is read-only."));
         }
-        let mut file = open_target(&path)
-            .map_err(|error| io_refusal(&requested, "open target for editing", error))?;
+        let mut file = open_target(&path, writable).map_err(|error| {
+            let action = if writable { "open target for editing" } else { "open target for reading" };
+            io_refusal(&requested, action, error)
+        })?;
         let (identity, permissions) = attributes(&file)
             .map_err(|error| io_refusal(&requested, "inspect open target", error))?;
-        if permissions.readonly() {
+        if writable && permissions.readonly() {
             return Err(file_refusal(&requested, "The target is read-only."));
         }
         let mut bytes = Vec::new();
@@ -57,9 +67,37 @@ impl Snapshot {
         })
     }
 
+    pub(super) fn destination(
+        &self,
+        path: &str,
+        base: Option<&Path>,
+    ) -> Result<DestinationTarget, String> {
+        let requested = resolve(Path::new(path), base)?;
+        let path = fs::canonicalize(&requested)
+            .map_err(|error| io_refusal(&requested, "resolve destination", error))?;
+        if path == self.path {
+            return Ok(DestinationTarget::Same(requested));
+        }
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| io_refusal(&requested, "inspect destination", error))?;
+        if !metadata.is_file() {
+            return Err(file_refusal(&requested, "The destination must be a regular file."));
+        }
+        let file = open_target(&path, false)
+            .map_err(|error| io_refusal(&requested, "open destination for reading", error))?;
+        let (identity, _) = attributes(&file)
+            .map_err(|error| io_refusal(&requested, "inspect open destination", error))?;
+        Ok(if identity == self.identity {
+            DestinationTarget::Hardlink
+        } else {
+            DestinationTarget::Distinct
+        })
+    }
+
     pub(super) fn commit(
         self,
         bytes: &[u8],
+        alias: Option<&Path>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         before_recheck: impl FnOnce(),
     ) -> Result<(PathBuf, Vec<u8>), String> {
@@ -74,6 +112,9 @@ impl Snapshot {
 
         before_recheck();
         self.recheck()?;
+        if let Some(alias) = alias.filter(|alias| *alias != self.requested) {
+            drop(self.open_same_target(alias)?);
+        }
         let Self {
             original,
             requested,
@@ -93,7 +134,7 @@ impl Snapshot {
     }
 
     fn recheck(&self) -> Result<(), String> {
-        let mut file = self.open_same_target()?;
+        let mut file = self.open_same_target(&self.requested)?;
         let mut buffer = [0; 16 * 1024];
         for expected in self.bytes.chunks(buffer.len()) {
             let actual = &mut buffer[..expected.len()];
@@ -115,12 +156,12 @@ impl Snapshot {
         }
         // The open handle could still be readable if the name was replaced
         // during the byte comparison. Check the name again before closing.
-        drop(self.open_same_target()?);
+        drop(self.open_same_target(&self.requested)?);
         Ok(())
     }
 
-    fn open_same_target(&self) -> Result<File, String> {
-        let path = fs::canonicalize(&self.requested)
+    fn open_same_target(&self, requested: &Path) -> Result<File, String> {
+        let path = fs::canonicalize(requested)
             .map_err(|error| self.recheck_error("resolve target again", error))?;
         if path != self.path {
             return Err(self.stale());
@@ -131,7 +172,7 @@ impl Snapshot {
             return Err(self.stale());
         }
         let file =
-            open_target(&path).map_err(|error| self.recheck_error("open target again", error))?;
+            open_target(&path, true).map_err(|error| self.recheck_error("open target again", error))?;
         let (identity, permissions) = attributes(&file)
             .map_err(|error| self.recheck_error("verify target binding", error))?;
         if identity != self.identity || permissions != self.permissions {
@@ -164,6 +205,12 @@ impl Snapshot {
     fn io_refusal(&self, action: &str, error: io::Error) -> String {
         io_refusal(&self.requested, action, error)
     }
+}
+
+pub(super) enum DestinationTarget {
+    Same(PathBuf),
+    Distinct,
+    Hardlink,
 }
 
 fn resolve(path: &Path, base: Option<&Path>) -> Result<PathBuf, String> {
@@ -208,9 +255,9 @@ fn resolve(path: &Path, base: Option<&Path>) -> Result<PathBuf, String> {
     Ok(base.join(path))
 }
 
-fn open_target(path: &Path) -> io::Result<File> {
+fn open_target(path: &Path, writable: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;

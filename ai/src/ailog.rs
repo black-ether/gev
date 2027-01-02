@@ -253,12 +253,16 @@ fn scrub_json_values(value: &mut serde_json::Value, secrets: &[String]) -> usize
 
 /// SHA-256 of `data`, as lowercase hex.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
+    let digest = sha256_digest(data);
     let mut out = String::with_capacity(64);
     for b in digest {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data)
 }
 
 struct Sha256 {

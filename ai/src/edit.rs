@@ -1,8 +1,10 @@
-//! Exact replacement in one existing file. The caller supplies the pinned base.
+//! Exact and guarded range edits in one existing file.
 
 mod diagnostic;
 mod evidence;
 pub(crate) use evidence::DIFF_LIMIT;
+mod range;
+pub(crate) use range::{RangeDetails, RangeOutcome};
 mod target;
 #[cfg(test)]
 mod tests;
@@ -106,7 +108,7 @@ impl ExactEdit {
         self.validate_pair_count()?;
         let target = target::Snapshot::read(&self.path, base)?;
         let (after, spans) = self.replacement_bytes(&target.path, &target.bytes)?;
-        let (path, before) = target.commit(&after, write, before_recheck)?;
+        let (path, before) = target.commit(&after, None, write, before_recheck)?;
         Ok(AppliedEdit {
             path,
             before,
@@ -116,15 +118,7 @@ impl ExactEdit {
     }
 
     fn replacement_bytes(&self, path: &Path, bytes: &[u8]) -> Result<Splice, String> {
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            diagnostic::file_refusal(
-                path,
-                &format!(
-                    "Invalid UTF-8 at byte offset {}. Use shell or an encoding-aware editor.",
-                    error.valid_up_to()
-                ),
-            )
-        })?;
+        let text = utf8(path, bytes)?;
         let raw = text.strip_prefix('\u{feff}').unwrap_or(text);
         let normalized = normalize(raw);
         let olds: Vec<_> = self.edits.iter().map(|edit| normalize(&edit.old)).collect();
@@ -171,6 +165,18 @@ impl ExactEdit {
     }
 }
 
+fn utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, String> {
+    std::str::from_utf8(bytes).map_err(|error| {
+        diagnostic::file_refusal(
+            path,
+            &format!(
+                "Invalid UTF-8 at byte offset {}. Use shell or an encoding-aware editor.",
+                error.valid_up_to()
+            ),
+        )
+    })
+}
+
 #[derive(Clone)]
 enum Failure {
     Empty,
@@ -206,6 +212,40 @@ fn occurrences(text: &str, needle: &str) -> Vec<usize> {
 
 type Splice = (Vec<u8>, Vec<(Range<usize>, Range<usize>)>);
 
+struct Splicer<'a> {
+    original: &'a [u8],
+    out: Vec<u8>,
+    spans: Vec<(Range<usize>, Range<usize>)>,
+    last: usize,
+}
+
+impl<'a> Splicer<'a> {
+    fn new(original: &'a str, changes: usize) -> Self {
+        Self {
+            original: original.as_bytes(),
+            out: Vec::with_capacity(original.len()),
+            spans: Vec::with_capacity(changes),
+            last: 0,
+        }
+    }
+
+    /// Changes are supplied in original byte order, with no overlaps.
+    fn push(&mut self, old: Range<usize>, write_new: impl FnOnce(&mut Vec<u8>)) -> Range<usize> {
+        self.out.extend_from_slice(&self.original[self.last..old.start]);
+        let start = self.out.len();
+        write_new(&mut self.out);
+        let new = start..self.out.len();
+        self.last = old.end;
+        self.spans.push((old, new.clone()));
+        new
+    }
+
+    fn finish(mut self) -> Splice {
+        self.out.extend_from_slice(&self.original[self.last..]);
+        (self.out, self.spans)
+    }
+}
+
 /// Map sorted normalized boundaries back to raw byte boundaries with one
 /// forward pass. A CRLF maps to one byte and can never be split by a span.
 fn splice(
@@ -214,9 +254,8 @@ fn splice(
     spans: &[(Range<usize>, usize)],
     news: &[Cow<'_, str>],
 ) -> Splice {
-    let mut changed = Vec::with_capacity(spans.len());
-    let mut out = Vec::with_capacity(text.len());
-    out.extend_from_slice(&text.as_bytes()[..text.len() - raw.len()]);
+    let mut splicer = Splicer::new(text, spans.len());
+    let bom = text.len() - raw.len();
     let mut crlf = raw
         .match_indices("\r\n")
         .map(|(offset, _)| offset)
@@ -229,38 +268,37 @@ fn splice(
         offset + removed
     };
     let dominant = dominant_ending(raw);
-    let mut last = 0;
     for (span, index) in spans {
         let start = raw_offset(span.start);
         let end = raw_offset(span.end);
-        out.extend_from_slice(&raw.as_bytes()[last..start]);
-        let output_start = out.len();
-        let mut matched = raw[start..end]
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .map(|line| {
-                if line.ends_with("\r\n") {
-                    b"\r\n".as_slice()
-                } else {
-                    b"\n"
-                }
-            });
-        let mut ending = dominant;
-        for line in news[*index].split_inclusive('\n') {
-            if let Some(content) = line.strip_suffix('\n') {
-                ending = matched.next().unwrap_or(ending);
-                out.extend_from_slice(content.as_bytes());
-                out.extend_from_slice(ending);
-            } else {
-                out.extend_from_slice(line.as_bytes());
-            }
-        }
-        let bom = text.len() - raw.len();
-        changed.push((start + bom..end + bom, output_start..out.len()));
-        last = end;
+        splicer.push(start + bom..end + bom, |out| {
+            write_replacement(out, &news[*index], &raw[start..end], dominant);
+        });
     }
-    out.extend_from_slice(&raw.as_bytes()[last..]);
-    (out, changed)
+    splicer.finish()
+}
+
+fn write_replacement(out: &mut Vec<u8>, new: &str, matched: &str, dominant: &[u8]) {
+    let mut endings = matched
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| {
+            if line.ends_with("\r\n") {
+                b"\r\n".as_slice()
+            } else {
+                b"\n"
+            }
+        });
+    let mut ending = dominant;
+    for line in new.split_inclusive('\n') {
+        if let Some(content) = line.strip_suffix('\n') {
+            ending = endings.next().unwrap_or(ending);
+            out.extend_from_slice(content.as_bytes());
+            out.extend_from_slice(ending);
+        } else {
+            out.extend_from_slice(line.as_bytes());
+        }
+    }
 }
 
 fn dominant_ending(raw: &str) -> &'static [u8] {

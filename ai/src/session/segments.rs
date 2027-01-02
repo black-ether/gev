@@ -986,7 +986,7 @@ fn render_executions(history: &[Message]) -> String {
                             format!("schedule {}", call.arguments_json)
                         }
                         Ok(crate::client::NativeArguments::Edit(args)) => {
-                            format!("edit {}", args.path)
+                            format!("edit {}", args.path())
                         }
                         Err(_) => call.arguments_json.clone(),
                     };

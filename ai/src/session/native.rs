@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use super::file_tracking::Snapshot;
 use super::*;
 use crate::client::{
-    build_request_with_tools, CallArgumentError, CompletedResponse, NativeArguments, NativeCall,
+    build_request_with_tools, CallArgumentError, CompletedResponse, EditArguments, NativeArguments, NativeCall,
     NativeTools, ShellToolArguments, ToolResult, ToolResultError, EDIT_TOOL_NAME,
     SCHEDULE_TOOL_NAME, SHELL_TOOL_NAME,
 };
+use crate::edit::{RangeDetails, RangeOutcome};
 use crate::schedule::{ScheduleError, ScheduleRequest, ScheduleResult};
 
 #[derive(Clone, Copy, Default)]
@@ -1440,6 +1441,7 @@ impl Session {
                     "[gev: tool result missing at drain]".into(),
                     None,
                     ArtifactStatus::None,
+                    None,
                     Some(outcomes),
                 );
             }
@@ -1521,6 +1523,7 @@ impl Session {
                     format!("[gev: {error} was not advertised on this request]"),
                     None,
                     ArtifactStatus::None,
+                    None,
                     Some(outcomes),
                 );
                 continue;
@@ -1565,6 +1568,7 @@ impl Session {
         // custody. Refresh so reclaimed and explicitly abandoned rows release
         // the fence, then refuse any write while custody remains unresolved.
         self.refresh_custody_hold();
+        let mut range_details = None;
         let (status, error, text) = if self.execution_active() {
             (
                 ToolStatus::Refused,
@@ -1576,10 +1580,10 @@ impl Session {
         } else {
             let call = &self.pending_batch.as_ref().unwrap().calls()[index];
             match &call.decoded_arguments {
-                Ok(NativeArguments::Edit(args)) => match args.apply(Some(&self.worktree_dir())) {
+                Ok(NativeArguments::Edit(EditArguments::Exact(args))) => match args.apply(Some(&self.worktree_dir())) {
                     Ok(applied) => {
                         let message = applied.message(&args.path, args.edits.len());
-                        self.record_applied_edit(index, &applied, outcomes);
+                        self.record_applied_edit(index, &applied, None, outcomes);
                         (ToolStatus::Succeeded, None, message)
                     }
                     Err(reason) => (
@@ -1588,6 +1592,19 @@ impl Session {
                         reason,
                     ),
                 },
+                Ok(NativeArguments::Edit(EditArguments::Range(args))) => {
+                    let RangeOutcome { result, details } = args.apply(Some(&self.worktree_dir()));
+                    range_details = Some(details);
+                    match result {
+                        Ok(success) => {
+                            if let Some(applied) = &success.applied {
+                                self.record_applied_edit(index, applied, range_details.as_ref(), outcomes);
+                            }
+                            (ToolStatus::Succeeded, None, success.message)
+                        }
+                        Err(reason) => (ToolStatus::Refused, Some(ToolResultError::Execution), reason),
+                    }
+                }
                 Err(error) => (
                     ToolStatus::Refused,
                     Some(ToolResultError::InvalidArguments),
@@ -1600,9 +1617,6 @@ impl Session {
                 ),
             }
         };
-        if status == ToolStatus::Succeeded {
-            self.pending_batch.as_mut().unwrap().edit_committed = true;
-        }
         self.record_slot_at(
             index,
             status,
@@ -1610,6 +1624,7 @@ impl Session {
             text,
             None,
             ArtifactStatus::None,
+            range_details.as_ref(),
             Some(outcomes),
         );
     }
@@ -1618,6 +1633,7 @@ impl Session {
         &mut self,
         index: usize,
         applied: &crate::edit::AppliedEdit,
+        range_details: Option<&RangeDetails>,
         outcomes: &mut Vec<Outcome>,
     ) {
         let batch = self.pending_batch.as_ref().unwrap();
@@ -1625,9 +1641,20 @@ impl Session {
         let Ok(NativeArguments::Edit(args)) = &call.decoded_arguments else {
             unreachable!("only a validated edit can commit");
         };
+        let (supplied_path, replacement_count) = match args {
+            EditArguments::Exact(exact) => (exact.path.as_str(), Some(exact.edits.len())),
+            EditArguments::Range(range) => {
+                use crate::client::RangeOperation;
+                let path = match &range.operation {
+                    RangeOperation::Move { destination, .. } | RangeOperation::Copy { destination, .. } => &destination.path,
+                    _ => &range.source.path,
+                };
+                (path.as_str(), None)
+            }
+        };
         // Always build the A3 unified-hunk evidence so the live display can
         // use it even when recording is off; never re-read the file here.
-        let evidence = applied.evidence(Path::new(&args.path), true);
+        let evidence = applied.evidence(Path::new(supplied_path), true);
         let source = FileChangeSource::DirectEdit;
         if let Some(log) = &self.log {
             let invocation = batch.slots[index].invocation;
@@ -1635,7 +1662,7 @@ impl Session {
             let request = batch.origin.request;
             let write_ordinal = 1;
             let name = format!("t{turn}-r{request}-i{}-w{write_ordinal}.diff", invocation.0);
-            log.edit_applied(turn, &name, serde_json::json!({
+            let mut fields = serde_json::json!({
                 "source": source,
                 "batch_id": batch.batch_id,
                 "turn_id": turn,
@@ -1645,19 +1672,25 @@ impl Session {
                 "provider_call_id": call.provider_call_id,
                 "invocation_id": invocation,
                 "write_ordinal": write_ordinal,
-                "supplied_path": args.path,
+                "supplied_path": supplied_path,
                 "resolved_path": applied.path.to_string_lossy(),
-                "replacement_count": args.edits.len(),
                 "added_lines": evidence.added_lines,
                 "removed_lines": evidence.removed_lines,
                 "before_bytes": applied.before.len(),
                 "after_bytes": applied.after.len(),
                 "before_sha256": ailog::sha256_hex(&applied.before),
                 "after_sha256": ailog::sha256_hex(&applied.after),
-            }), evidence.diff.as_deref());
+            });
+            if let Some(count) = replacement_count {
+                fields["replacement_count"] = count.into();
+            }
+            if let Some(details) = range_details {
+                fields["range_edit"] = serde_json::json!(details);
+            }
+            log.edit_applied(turn, &name, fields, evidence.diff.as_deref());
         }
         let files = vec![FileChange {
-            path: crate::edit::summary_path(&args.path),
+            path: crate::edit::summary_path(supplied_path),
             classification: FileChangeClassification::Modified,
             added_lines: evidence.added_lines as u64,
             removed_lines: evidence.removed_lines as u64,
@@ -1679,6 +1712,7 @@ impl Session {
             files,
             direct_diff,
         });
+        self.pending_batch.as_mut().unwrap().edit_committed = true;
     }
 
     pub(super) fn poll_schedule_result(&mut self, outcomes: &mut Vec<Outcome>) {
@@ -1698,7 +1732,7 @@ impl Session {
                 match result {
                     Ok(receipt) => {
                         let text = serde_json::json!({"job_id": receipt.job_id}).to_string();
-                        self.record_slot_at(slot, ToolStatus::Succeeded, None, text, None, ArtifactStatus::None, Some(outcomes));
+                        self.record_slot_at(slot, ToolStatus::Succeeded, None, text, None, ArtifactStatus::None, None, Some(outcomes));
                         if let Some(log) = &self.log {
                             let turn = self.active_turn.unwrap_or(self.turn_seq);
                             log.native_activity(
@@ -1790,6 +1824,7 @@ impl Session {
             format!("[gev schedule: {reason}]"),
             None,
             ArtifactStatus::None,
+            None,
             Some(outcomes),
         );
     }
@@ -1845,6 +1880,7 @@ impl Session {
             text,
             None,
             ArtifactStatus::None,
+            None,
             Some(outcomes),
         );
     }
@@ -2003,6 +2039,7 @@ impl Session {
             text,
             artifact,
             artifact_status,
+            None,
             Some(outcomes),
         );
     }
@@ -2015,6 +2052,7 @@ impl Session {
         text: String,
         artifact: Option<ArtifactReference>,
         artifact_status: ArtifactStatus,
+        range_details: Option<&RangeDetails>,
         outcomes: Option<&mut Vec<Outcome>>,
     ) -> bool {
         let limits = self
@@ -2080,6 +2118,9 @@ impl Session {
             if let Some(artifact) = &result.artifact {
                 payload["artifact"] = serde_json::json!(artifact);
             }
+            if let Some(details) = range_details {
+                payload["range_edit"] = serde_json::json!(details);
+            }
             log.native_activity(batch.origin.turn, "native_result", &payload);
         }
         if let Some(outcomes) = outcomes {
@@ -2136,6 +2177,7 @@ impl Session {
                 format!("[gev {tool}: invocation cancelled]"),
                 None,
                 ArtifactStatus::OmittedCancelled,
+                None,
                 None,
             );
         }

@@ -8,6 +8,12 @@ use crate::schedule::{
     MAX_PROMPT_BYTES, MAX_RUNS, MIN_DELAY_SECONDS,
 };
 
+#[path = "range_edit.rs"]
+mod range_edit;
+pub use range_edit::RangeEdit;
+pub(crate) use range_edit::{Destination, Fingerprint, RangeOperation};
+use range_edit::{EditFields, Object};
+
 /// One chat message in the API conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
@@ -80,20 +86,26 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
     })
 }
 
-/// The exact replacement tool on an opted-in embedded CLI turn.
+/// The native edit tool on an opted-in embedded CLI turn.
 fn edit_tool_declaration() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
             "name": EDIT_TOOL_NAME,
             "description": format!(
-                "Replace exact text in one existing file. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, if a closest block is shown, check that it is the code you meant before copying old from it; otherwise reread the relevant lines. Earlier shell calls and schedule submissions settle before an edit. Later shell calls see committed changes. Example: {EDIT_FORMAT_EXAMPLE}"
+                "Edit one existing file. Omit op or use replace for exact replacements. Each old must occur exactly once; include surrounding lines to make it unique. All edits apply or none do. Copy old exactly as read, including indentation; CRLF and LF are equivalent. On a miss, check any closest block before copying old from it, or reread the relevant lines. Example: {EDIT_FORMAT_EXAMPLE}\n\
+                 For a guarded line range, use inspect with source.path, start, end, and the exact first and last lines, excluding their endings and the file BOM. Check the preview before mutating. Read more source context if the preview is insufficient. Supply source.path, start, end and the returned fingerprint for move, copy, delete and replace_range. Supply new for replace_range. Range calls handle one operation at a time.\n\
+                 For move and copy, supply destination with the exact anchor and the before line in the original file. Use move only within one file. Copy currently also requires one file. For a cross-file relocation, once cross-file copy is available, call copy and wait for success, then call delete on the original source range with its original fingerprint. The fingerprint returned by copy describes the destination. Earlier shell calls and schedule submissions settle before any edit call. Later shell calls see committed changes."
             ),
             "parameters": {
                 "type": "object",
-                "required": ["path", "edits"],
                 "additionalProperties": false,
                 "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["replace", "inspect", "move", "copy", "delete", "replace_range"],
+                        "description": "Defaults to replace, which requires path and edits."
+                    },
                     "path": {
                         "type": "string",
                         "description": "One existing file. Use an absolute path or a path relative to the pinned invocation directory."
@@ -112,7 +124,33 @@ fn edit_tool_declaration() -> serde_json::Value {
                                 "new": {"type": "string", "description": "Replacement text. Use an empty string to delete old."}
                             }
                         }
-                    }
+                    },
+                    "source": {
+                        "type": "object",
+                        "required": ["path", "start", "end"],
+                        "additionalProperties": false,
+                        "description": "The inclusive range. For inspect supply first and last. For mutations supply fingerprint as the sole proof.",
+                        "properties": {
+                            "path": {"type": "string", "description": "One existing file. Absolute or relative to the pinned invocation directory."},
+                            "start": {"type": "integer", "minimum": 1, "description": "First line, inclusive (1-based)."},
+                            "end": {"type": "integer", "minimum": 1, "description": "Last line, inclusive (1-based)."},
+                            "first": {"type": "string", "description": "Inspect only. Exact text at start, excluding the ending and file BOM."},
+                            "last": {"type": "string", "description": "Inspect only. Exact text at end, excluding the ending and file BOM."},
+                            "fingerprint": {"type": "string", "description": "Mutations only. Copy the fingerprint verbatim from an inspect or a previous successful range edit."}
+                        }
+                    },
+                    "destination": {
+                        "type": "object",
+                        "required": ["path", "before", "anchor"],
+                        "additionalProperties": false,
+                        "description": "Required for move and copy.",
+                        "properties": {
+                            "path": {"type": "string", "description": "The existing destination file. Use the same file as source."},
+                            "before": {"type": "integer", "minimum": 1, "description": "Insert before this original 1-based line. Use line count plus one to append."},
+                            "anchor": {"type": "string", "description": "Exact full text at before, excluding its ending and file BOM. For append use the current last line, or an empty string for an empty file."}
+                        }
+                    },
+                    "new": {"type": "string", "description": "Required for replace_range. Use an empty string to remove the range."}
                 }
             }
         }
@@ -516,89 +554,92 @@ impl<'de> Deserialize<'de> for EditList {
     }
 }
 
-impl<'de> Deserialize<'de> for ExactEdit {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditArguments {
+    Exact(ExactEdit),
+    Range(RangeEdit),
+}
+
+impl<'de> Deserialize<'de> for EditArguments {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct EditVisitor;
         impl<'de> Visitor<'de> for EditVisitor {
-            type Value = ExactEdit;
+            type Value = EditArguments;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("an edit arguments object")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExactEdit, A::Error> {
-                let mut path = None;
-                let mut edits = None;
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<EditArguments, A::Error> {
+                let mut fields = EditFields::default();
                 while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! read_field {
+                        ($field:ident, $value:expr) => {{
+                            if fields.$field.is_some() {
+                                return Err(A::Error::duplicate_field(stringify!($field)));
+                            }
+                            fields.$field = Some($value);
+                        }};
+                    }
                     match key.as_str() {
-                        "path" => {
-                            if path.is_some() {
-                                return Err(A::Error::custom("duplicate field `path`"));
-                            }
-                            path = Some(map.next_value_seed(FieldString("path"))?);
-                        }
-                        "edits" => {
-                            if edits.is_some() {
-                                return Err(A::Error::custom("duplicate field `edits`"));
-                            }
-                            edits = Some(map.next_value::<EditList>()?.0);
-                        }
-                        "old" | "new" => {
+                        "op" => read_field!(op, map.next_value_seed(FieldString("op"))?),
+                        "path" => read_field!(path, map.next_value_seed(FieldString("path"))?),
+                        "edits" => read_field!(edits, map.next_value::<EditList>()?.0),
+                        "source" => read_field!(source, map.next_value::<Object<_>>()?.0),
+                        "destination" => read_field!(destination, map.next_value::<Object<_>>()?.0),
+                        "new" => read_field!(new, map.next_value_seed(FieldString("new"))?),
+                        "old" => {
                             return Err(A::Error::custom(format!(
                                 "found `{key}` outside \"edits\". Wrap the pair in an \"edits\" array."
                             )));
                         }
                         other => {
                             return Err(A::Error::custom(format!(
-                                "unknown field `{}`, expected `path` or `edits`",
+                                "unknown edit field `{}`",
                                 display_key(other)
                             )));
                         }
                     }
                 }
-                let path =
-                    path.ok_or_else(|| A::Error::custom("missing field `path`"))?;
-                let edits =
-                    edits.ok_or_else(|| A::Error::custom("missing field `edits`"))?;
-                Ok(ExactEdit { path, edits })
+                fields.finish()
             }
 
-            fn visit_bool<E: DeError>(self, _: bool) -> Result<ExactEdit, E> {
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_i64<E: DeError>(self, _: i64) -> Result<ExactEdit, E> {
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_u64<E: DeError>(self, _: u64) -> Result<ExactEdit, E> {
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_f64<E: DeError>(self, _: f64) -> Result<ExactEdit, E> {
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_str<E: DeError>(self, _: &str) -> Result<ExactEdit, E> {
+            fn visit_str<E: DeError>(self, _: &str) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_string<E: DeError>(self, _: String) -> Result<ExactEdit, E> {
+            fn visit_string<E: DeError>(self, _: String) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_unit<E: DeError>(self) -> Result<ExactEdit, E> {
+            fn visit_unit<E: DeError>(self) -> Result<EditArguments, E> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<ExactEdit, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<EditArguments, A::Error> {
                 schema_type_error(
                     "arguments must be an object with \"path\" and \"edits\" (expected an object)",
                 )
@@ -608,7 +649,7 @@ impl<'de> Deserialize<'de> for ExactEdit {
     }
 }
 
-impl ExactEdit {
+impl EditArguments {
     pub(crate) fn decode(arguments: &str) -> Result<Self, String> {
         let edit = serde_json::from_str::<Self>(arguments).map_err(|error| {
             let detail = error.to_string();
@@ -621,10 +662,21 @@ impl ExactEdit {
             };
             edit_schema_error(&detail)
         })?;
-        edit.validate_pair_count()?;
+        if let Self::Exact(exact) = &edit {
+            exact.validate_pair_count()?;
+        }
         Ok(edit)
     }
 
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::Exact(exact) => &exact.path,
+            Self::Range(range) => &range.source.path,
+        }
+    }
+}
+
+impl ExactEdit {
     pub(crate) fn validate_pair_count(&self) -> Result<(), String> {
         if (1..=MAX_EDIT_PAIRS).contains(&self.edits.len()) {
             return Ok(());
@@ -636,11 +688,20 @@ impl ExactEdit {
     }
 }
 
+impl<'de> Deserialize<'de> for ExactEdit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match EditArguments::deserialize(deserializer)? {
+            EditArguments::Exact(exact) => Ok(exact),
+            EditArguments::Range(_) => Err(D::Error::custom("expected an exact replacement")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeArguments {
     Shell(ShellToolArguments),
     Schedule(ScheduleRequest),
-    Edit(ExactEdit),
+    Edit(EditArguments),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -682,7 +743,7 @@ pub(crate) fn decode_native_call_arguments(
         SHELL_TOOL_NAME => decode_shell_arguments(arguments_json)
             .map(NativeArguments::Shell)
             .map_err(CallArgumentError::InvalidArguments),
-        EDIT_TOOL_NAME => ExactEdit::decode(arguments_json)
+        EDIT_TOOL_NAME => EditArguments::decode(arguments_json)
             .map(NativeArguments::Edit)
             .map_err(CallArgumentError::InvalidArguments),
         SCHEDULE_TOOL_NAME => {

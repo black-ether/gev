@@ -225,10 +225,10 @@ fn strict_schema_gives_shape_specific_corrections() {
         ),
         (r#"{"path":"a","edits":[]} true"#, "trailing characters"),
     ] {
-        let refused = ExactEdit::decode(input).err().unwrap();
+        let refused = crate::client::EditArguments::decode(input).err().unwrap();
         assert!(refused.contains(expected), "{refused}");
     }
-    assert!(ExactEdit::decode(r#"{"path":"a","edits":[{"old":"a","new":"b"}]}"#).is_ok());
+    assert!(crate::client::EditArguments::decode(r#"{"path":"a","edits":[{"old":"a","new":"b"}]}"#).is_ok());
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn schema_refusals_name_encoded_and_separated_shapes_without_echoing_values() {
             "edits[0] is missing \"new\". Each array item must contain both \"old\" and \"new\"",
         ),
     ] {
-        let refused = ExactEdit::decode(&input).err().unwrap();
+        let refused = crate::client::EditArguments::decode(&input).err().unwrap();
         assert!(refused.contains("Invalid edit arguments."), "{refused}");
         assert!(refused.contains("Nothing written"), "{refused}");
         assert!(refused.contains(expected), "{refused}");
