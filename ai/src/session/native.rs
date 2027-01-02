@@ -2206,7 +2206,22 @@ impl Session {
         let Some(after) = Snapshot::capture(&self.worktree_dir()) else {
             return;
         };
-        let files = after.changes_since(&before);
+        let files = match after.changes_since(&before) {
+            Ok(files) => files,
+            Err(reason) => {
+                if let Some(log) = &self.log {
+                    log.native_activity(origin.turn, "file_observation_unavailable", &serde_json::json!({
+                        "source": FileChangeSource::ObservedWorktree,
+                        "shell_segment_ordinal": shell_segment_ordinal,
+                        "batch_id": batch_id,
+                        "turn_id": origin.turn,
+                        "request_id": origin.request,
+                        "reason": reason.reason(),
+                    }));
+                }
+                return;
+            }
+        };
         if files.is_empty() {
             return;
         }

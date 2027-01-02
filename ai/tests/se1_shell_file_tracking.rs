@@ -486,3 +486,76 @@ fn file_tracking_unchanged_worktree_produces_no_outcome_or_log_event() {
     let log = events(&logger);
     assert!(events_of(&log, "file_changes").is_empty(), "{log:?}");
 }
+
+#[test]
+fn baseline_change_marks_observation_unavailable_without_false_modifications() {
+    if !git_available() {
+        return;
+    }
+    let repo = TempDir::new("file-tracking-baseline");
+    let root = repo.0.path();
+    init_git_repo(root);
+    std::fs::write(root.join("edit.txt"), "keep\ndelete\ntail\n").unwrap();
+    commit_git_repo(root, "initial");
+
+    let tmp = TempDir::new("file-tracking-baseline-config");
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                edit_call(0, "edit", "edit.txt", "delete\n", ""),
+                native_call(1, "commit", r#"{"command":"commit"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_shell(&shell_json("later", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let logger = make_logger(&tmp);
+    let commit_root = root.to_path_buf();
+    let later = root.join("later.txt");
+    let executor = Arc::new(FileTrackingExecutor::new(vec![
+        Box::new(move || commit_git_repo(&commit_root, "commit edit")),
+        Box::new(move || std::fs::write(later, "observed\n").unwrap()),
+    ]));
+    let mut session = shell_session(
+        &cfg,
+        scope(&repo, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(executor),
+    );
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        std::fs::read_to_string(root.join("edit.txt")).unwrap(),
+        "keep\ntail\n"
+    );
+    let changes = file_changes(&outcomes);
+    assert_eq!(changes.len(), 1, "{outcomes:?}");
+    assert_eq!(changes[0].3.len(), 1);
+    assert_eq!(changes[0].3[0].path, "later.txt");
+    assert_eq!(
+        changes[0].3[0].classification,
+        gev_ai::session::FileChangeClassification::Created
+    );
+    assert_eq!((changes[0].3[0].added_lines, changes[0].3[0].removed_lines), (1, 0));
+
+    let records = events(&logger);
+    let observed = events_of(&records, "file_changes");
+    assert_eq!(observed.len(), 1, "{records:?}");
+    assert!(observed[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file["path"] != "edit.txt"));
+    let unavailable = events_of(&records, "file_observation_unavailable");
+    assert_eq!(unavailable.len(), 1, "{records:?}");
+    assert_eq!(unavailable[0]["source"], "observed_worktree");
+    assert_eq!(unavailable[0]["reason"], "baseline_changed");
+    assert_eq!(unavailable[0]["shell_segment_ordinal"], 1);
+    let direct = events_of(&records, "edit_applied");
+    assert_eq!(direct.len(), 1, "{records:?}");
+    assert_eq!(direct[0]["removed_lines"], 1);
+}

@@ -79,7 +79,24 @@ enum Entry {
 #[derive(Debug, Clone)]
 pub(super) struct Snapshot {
     root: PathBuf,
+    baseline: Vec<u8>,
     entries: BTreeMap<String, Entry>,
+}
+
+/// Why one observation window cannot be reported as a reliable delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unavailable {
+    RootChanged,
+    BaselineChanged,
+}
+
+impl Unavailable {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::RootChanged => "root_changed",
+            Self::BaselineChanged => "baseline_changed",
+        }
+    }
 }
 
 impl Snapshot {
@@ -93,6 +110,8 @@ impl Snapshot {
             return None;
         }
         let root = PathBuf::from(root_text);
+        let baseline = git_output(&root, &["rev-parse", "--verify", "HEAD"])?;
+        let baseline = baseline.trim_ascii_end().to_vec();
 
         let status = git_output(
             &root,
@@ -187,14 +206,23 @@ impl Snapshot {
             );
         }
 
-        Some(Snapshot { root, entries })
+        Some(Snapshot {
+            root,
+            baseline,
+            entries,
+        })
     }
 
     /// The difference between this snapshot and an earlier one, expressed as
-    /// changes caused in between. A different repository root yields nothing.
-    pub(super) fn changes_since(&self, before: &Snapshot) -> Vec<FileChange> {
+    /// changes caused in between. A different repository root or comparison
+    /// baseline makes the whole window unavailable rather than reporting
+    /// baseline transitions as file modifications.
+    pub(super) fn changes_since(&self, before: &Snapshot) -> Result<Vec<FileChange>, Unavailable> {
         if self.root != before.root {
-            return Vec::new();
+            return Err(Unavailable::RootChanged);
+        }
+        if self.baseline != before.baseline {
+            return Err(Unavailable::BaselineChanged);
         }
         let mut paths = BTreeSet::new();
         paths.extend(before.entries.keys().map(String::as_str));
@@ -207,7 +235,7 @@ impl Snapshot {
                 changes.push(change);
             }
         }
-        changes
+        Ok(changes)
     }
 }
 
