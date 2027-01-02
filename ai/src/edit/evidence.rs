@@ -41,8 +41,12 @@ pub(super) fn normalized(line: &str) -> (&str, bool) {
 }
 
 fn line_count(text: &str) -> usize {
-    text.bytes().filter(|&byte| byte == b'\n').count()
-        + usize::from(!text.is_empty() && !text.ends_with('\n'))
+    count_lines(text.as_bytes())
+}
+
+pub(crate) fn count_lines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
 }
 
 fn write_lines(out: &mut BoundedDiff, prefix: char, text: &str) -> fmt::Result {

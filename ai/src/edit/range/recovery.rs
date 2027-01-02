@@ -49,7 +49,9 @@ impl From<String> for RangeRefusal {
 impl From<CommitError> for RangeRefusal {
     fn from(error: CommitError) -> Self {
         match error {
-            CommitError::Io(message) => Self::with_message("commit_io", message),
+            CommitError::Io(message)
+            | CommitError::Permission(message)
+            | CommitError::Budget(message) => Self::with_message("commit_io", message),
             CommitError::Changed(message) => Self::with_message("changed_during_edit", message),
         }
     }

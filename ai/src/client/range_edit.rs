@@ -138,6 +138,7 @@ pub(super) struct EditFields {
     pub(super) op: Option<String>,
     pub(super) path: Option<String>,
     pub(super) edits: Option<Vec<Replacement>>,
+    pub(super) files: Option<Vec<ExactEdit>>,
     pub(super) source: Option<SourceFields>,
     pub(super) destination: Option<Destination>,
     pub(super) new: Option<String>,
@@ -159,6 +160,14 @@ impl EditFields {
                     ("destination", self.destination.is_some()),
                 ],
             )?;
+            if let Some(files) = self.files {
+                if self.path.is_some() || self.edits.is_some() {
+                    return Err(E::custom(
+                        "Use either top-level path and edits or a files array with 1–8 entries. Remove the fields from the other form.",
+                    ));
+                }
+                return Ok(EditArguments::Files(files));
+            }
             return Ok(EditArguments::Exact(ExactEdit {
                 path: self.path.ok_or_else(|| E::missing_field("path"))?,
                 edits: self.edits.ok_or_else(|| E::missing_field("edits"))?,
@@ -175,6 +184,7 @@ impl EditFields {
             [
                 ("path", self.path.is_some()),
                 ("edits", self.edits.is_some()),
+                ("files", self.files.is_some()),
                 (
                     "destination",
                     self.destination.is_some() && !matches!(op, "move" | "copy"),

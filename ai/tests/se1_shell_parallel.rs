@@ -114,6 +114,88 @@ fn edit_barriers_keep_shell_parallel_and_defer_post_barrier_cwd_preparation() {
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
 }
 
+#[cfg(windows)]
+#[test]
+fn later_shell_observes_only_the_committed_prefix_after_a_real_publish_failure() {
+    use gev_ai::client::{Message, ToolStatus};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let tmp = TempDir::new("edit-partial-rename");
+    let root = tmp.0.path().to_path_buf();
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(root.join(path), "before").unwrap();
+    }
+    // Allow all opens used in validation and recheck, but deny the rename.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(root.join("b.txt"))
+        .unwrap();
+    let files: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+        .into_iter()
+        .map(|path| serde_json::json!({"path":path,"edits":[{"old":"before","new":"after"}]}))
+        .collect();
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                edit_call_with(0, "batch", &serde_json::json!({"files":files})),
+                native_call(1, "read", r#"{"command":"read every file"}"#),
+            ],
+            "",
+            (0, 0),
+        ),
+        reply_one("done"),
+    ]);
+    let executor = ProbeExecutor::new(move |request, _| {
+        let read = |path| std::fs::read_to_string(root.join(path)).unwrap();
+        let contents = format!("{},{},{}", read("a.txt"), read("b.txt"), read("c.txt"));
+        text_result(request.execution_id, ExecOutcome::Exited(0), &contents)
+    });
+    let cfg = config(&tmp, &stub.base_url, true);
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(executor),
+    );
+    session.enable_embedded_cli_edits();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    wait_turn_end(&mut session);
+    drop(held);
+    let results = session
+        .history()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(results[0].status, ToolStatus::Failed);
+    let report: serde_json::Value = serde_json::from_str(&results[0].bounded_text).unwrap();
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["files"][0]["status"], "committed");
+    assert_eq!(report["files"][1]["phase"], "publish");
+    assert_eq!(report["files"][2]["status"], "not_attempted");
+    assert!(results[1].bounded_text.contains("after,before,before"));
+
+    let rows = events(&logger);
+    let writes = events_of(&rows, "edit_applied");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["write_ordinal"], 1);
+    let recorded = events_of(&rows, "native_result");
+    assert_eq!(recorded[0]["invocation_id"], writes[0]["invocation_id"]);
+    assert_eq!(recorded[0]["batch_edit"]["files"], report["files"]);
+    assert!(!std::fs::read_dir(tmp.0.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".gev-edit-")
+    }));
+}
+
 // ---- NT6 Part 1: parallel execution core ----
 
 #[test]

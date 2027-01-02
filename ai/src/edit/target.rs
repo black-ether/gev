@@ -24,57 +24,98 @@ pub(super) enum CommitGuard<'a> {
 #[derive(Debug)]
 pub(super) enum CommitError {
     Io(String),
+    Permission(String),
+    Budget(String),
     Changed(String),
+}
+
+pub(super) struct CommitFailure {
+    pub(super) phase: super::Phase,
+    pub(super) error: CommitError,
+    pub(super) cleanup_failed: bool,
 }
 
 impl From<CommitError> for String {
     fn from(error: CommitError) -> Self {
         match error {
-            CommitError::Io(message) | CommitError::Changed(message) => message,
+            CommitError::Io(message)
+            | CommitError::Permission(message)
+            | CommitError::Budget(message)
+            | CommitError::Changed(message) => message,
         }
     }
 }
 
 impl Snapshot {
     pub(super) fn read(path: &str, base: Option<&Path>) -> Result<Self, String> {
-        Self::read_with_access(path, base, true)
+        Self::read_checked(path, base).map_err(Into::into)
+    }
+
+    pub(super) fn read_checked(path: &str, base: Option<&Path>) -> Result<Self, CommitError> {
+        Self::read_with_access(path, base, true, None)
     }
 
     pub(super) fn read_only(path: &str, base: Option<&Path>) -> Result<Self, String> {
-        Self::read_with_access(path, base, false)
+        Self::read_with_access(path, base, false, None).map_err(Into::into)
     }
 
-    fn read_with_access(path: &str, base: Option<&Path>, writable: bool) -> Result<Self, String> {
-        let requested = resolve(Path::new(path), base)?;
+    pub(super) fn read_bounded(
+        path: &str,
+        base: Option<&Path>,
+        limit: usize,
+    ) -> Result<Self, CommitError> {
+        Self::read_with_access(path, base, true, Some(limit))
+    }
+
+    fn read_with_access(
+        path: &str,
+        base: Option<&Path>,
+        writable: bool,
+        limit: Option<usize>,
+    ) -> Result<Self, CommitError> {
+        let requested = resolve(Path::new(path), base).map_err(CommitError::Io)?;
         let path = fs::canonicalize(&requested)
-            .map_err(|error| io_refusal(&requested, "resolve target", error))?;
+            .map_err(|error| target_io(&requested, "resolve target", error))?;
         let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| io_refusal(&requested, "inspect target", error))?;
+            .map_err(|error| target_io(&requested, "inspect target", error))?;
         if metadata.is_dir() {
-            return Err(file_refusal(
+            return Err(CommitError::Io(file_refusal(
                 &requested,
                 "The target is a directory. Name an existing regular file.",
-            ));
+            )));
         }
         if !metadata.is_file() {
-            return Err(file_refusal(
+            return Err(CommitError::Io(file_refusal(
                 &requested,
                 "The target must be a regular file.",
-            ));
+            )));
         }
         if writable && metadata.permissions().readonly() {
-            return Err(file_refusal(&requested, "The target is read-only."));
+            return Err(CommitError::Permission(file_refusal(
+                &requested,
+                "The target is read-only.",
+            )));
         }
         let file = open_target(&path, writable).map_err(|error| {
             let action = if writable { "open target for editing" } else { "open target for reading" };
-            io_refusal(&requested, action, error)
+            target_io(&requested, action, error)
         })?;
         let (identity, permissions) = attributes(&file)
-            .map_err(|error| io_refusal(&requested, "inspect open target", error))?;
+            .map_err(|error| target_io(&requested, "inspect open target", error))?;
         if writable && permissions.readonly() {
-            return Err(file_refusal(&requested, "The target is read-only."));
+            return Err(CommitError::Permission(file_refusal(
+                &requested,
+                "The target is read-only.",
+            )));
         }
-        Self::read_open_file(requested, path, file, (identity, permissions), writable)
+        Self::read_open_file(
+            requested,
+            path,
+            file,
+            (identity, permissions),
+            writable,
+            limit,
+        )
     }
 
     fn read_open_file(
@@ -83,10 +124,35 @@ impl Snapshot {
         mut file: File,
         (identity, permissions): (FileIdentity, Permissions),
         writable: bool,
-    ) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| io_refusal(&requested, "read target", error))?;
+        limit: Option<usize>,
+    ) -> Result<Self, CommitError> {
+        let read_error = |error| target_io(&requested, "read target", error);
+        let bytes = if let Some(limit) = limit {
+            let len = file
+                .metadata()
+                .map_err(|error| target_io(&requested, "inspect target length", error))?
+                .len();
+            if len > limit as u64 {
+                return Err(CommitError::Budget(super::BUDGET_MESSAGE.into()));
+            }
+            // The open handle's length bounds the allocation and the read.
+            // Refuse a concurrent length change instead of growing the buffer.
+            let mut bytes = vec![0; len as usize];
+            if let Err(error) = file.read_exact(&mut bytes) {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    return Err(changed(&requested));
+                }
+                return Err(read_error(error));
+            }
+            if file.read(&mut [0]).map_err(read_error)? != 0 {
+                return Err(changed(&requested));
+            }
+            bytes
+        } else {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(read_error)?;
+            bytes
+        };
         Ok(Self {
             requested,
             path,
@@ -96,6 +162,19 @@ impl Snapshot {
             original: file,
             writable,
         })
+    }
+
+    pub(super) fn same_destination(&self, other: &Self) -> bool {
+        self.path == other.path || self.identity == other.identity
+    }
+
+    pub(super) fn supports_batch_publication(&self) -> bool {
+        local_rename_volume(&self.original)
+    }
+
+    pub(super) fn supports_batch_stage(&self, stage: &Stage) -> bool {
+        local_rename_volume(&stage.file)
+            && attributes(&stage.file).is_ok_and(|(identity, _)| identity.0 == self.identity.0)
     }
 
     pub(super) fn destination(
@@ -126,38 +205,85 @@ impl Snapshot {
     }
 
     pub(super) fn commit(
-        mut self,
+        self,
         bytes: &[u8],
         guard: Option<CommitGuard<'_>>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         before_recheck: impl FnOnce(),
     ) -> Result<(PathBuf, Vec<u8>), CommitError> {
+        self.commit_phased(bytes, guard, write, before_recheck)
+            .map_err(|failure| failure.error)
+    }
+
+    pub(super) fn commit_phased(
+        mut self,
+        bytes: &[u8],
+        guard: Option<CommitGuard<'_>>,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        before_recheck: impl FnOnce(),
+    ) -> Result<(PathBuf, Vec<u8>), CommitFailure> {
+        use super::Phase;
+        let stage_error = |error| CommitFailure {
+            phase: Phase::Stage,
+            error,
+            cleanup_failed: false,
+        };
+        let mut stage = self.stage().map_err(stage_error)?;
+        let result = (|| {
+            self.finalize_stage(&mut stage, bytes, write)
+                .map_err(|error| (Phase::Stage, error))?;
+            before_recheck();
+            if let Some(CommitGuard::CopySource(source)) = guard {
+                source.recheck().map_err(|error| (Phase::Recheck, error))?;
+            }
+            self.recheck().map_err(|error| (Phase::Recheck, error))?;
+            if let Some(CommitGuard::Alias(alias)) = guard {
+                if alias != self.requested {
+                    drop(
+                        self.open_same_target(alias, true)
+                            .map_err(|error| (Phase::Recheck, error))?,
+                    );
+                }
+            }
+            self.publish(&mut stage)
+                .map_err(|error| (Phase::Publish, error))
+        })();
+        result.map_err(|(phase, error)| CommitFailure {
+            phase,
+            error,
+            cleanup_failed: stage.cleanup().is_err(),
+        })
+    }
+
+    pub(super) fn stage(&mut self) -> Result<Stage, CommitError> {
         if !self.writable {
             if self.permissions.readonly() {
-                return Err(CommitError::Io(file_refusal(&self.requested, "The target is read-only.")));
+                return Err(CommitError::Permission(file_refusal(
+                    &self.requested,
+                    "The target is read-only.",
+                )));
             }
             self.original = self.open_same_target(&self.requested, true)?;
             self.writable = true;
         }
         let parent = self.path.parent().expect("a regular file has a parent");
-        let (stage, mut file) =
-            Stage::create(parent).map_err(|error| self.commit_io("create staging file", error))?;
-        write(&mut file, bytes)
+        Stage::create(parent).map_err(|error| self.commit_io("create staging file", error))
+    }
+
+    pub(super) fn finalize_stage(
+        &self,
+        stage: &mut Stage,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), CommitError> {
+        let file = &mut stage.file;
+        write(file, bytes)
             .and_then(|()| file.set_permissions(self.permissions.clone()))
             .and_then(|()| file.flush())
-            .map_err(|error| self.commit_io("write staging file", error))?;
-        drop(file);
+            .map_err(|error| self.commit_io("write staging file", error))
+    }
 
-        before_recheck();
-        if let Some(CommitGuard::CopySource(source)) = guard {
-            source.recheck()?;
-        }
-        self.recheck()?;
-        if let Some(CommitGuard::Alias(alias)) = guard {
-            if alias != self.requested {
-                drop(self.open_same_target(alias, true)?);
-            }
-        }
+    pub(super) fn publish(self, stage: &mut Stage) -> Result<(PathBuf, Vec<u8>), CommitError> {
         let Self {
             original,
             requested,
@@ -165,18 +291,17 @@ impl Snapshot {
             bytes,
             ..
         } = self;
-        // Keep the original identity alive through the check, even if a
-        // writer unlinks it. Close our final handle before replacing on Windows.
+        // Retain the original handle through the final destination check.
         drop(original);
         stage.replace(&path).map_err(|error| {
             #[cfg(windows)]
             let error = classify_replace_error(&path, error);
-            CommitError::Io(io_refusal(&requested, "replace target", error))
+            target_io(&requested, "replace target", error)
         })?;
         Ok((path, bytes))
     }
 
-    fn recheck(&self) -> Result<(), CommitError> {
+    pub(super) fn recheck(&self) -> Result<(), CommitError> {
         let mut file = self.open_same_target(&self.requested, self.writable)?;
         let mut buffer = [0; 16 * 1024];
         for expected in self.bytes.chunks(buffer.len()) {
@@ -239,14 +364,11 @@ impl Snapshot {
     }
 
     fn stale(&self) -> CommitError {
-        CommitError::Changed(file_refusal(
-            &self.requested,
-            "The target changed during the edit. Reread the relevant part before retrying.",
-        ))
+        changed(&self.requested)
     }
 
     fn commit_io(&self, action: &str, error: io::Error) -> CommitError {
-        CommitError::Io(io_refusal(&self.requested, action, error))
+        target_io(&self.requested, action, error)
     }
 }
 
@@ -267,7 +389,15 @@ impl OpenDestination {
     pub(super) fn snapshot(self) -> Result<Snapshot, String> {
         // Read through the handle used for the hardlink check. The writer
         // checks that the destination still resolves to this same identity.
-        Snapshot::read_open_file(self.requested, self.path, self.file, self.attributes, false)
+        Snapshot::read_open_file(
+            self.requested,
+            self.path,
+            self.file,
+            self.attributes,
+            false,
+            None,
+        )
+        .map_err(Into::into)
     }
 }
 
@@ -384,6 +514,23 @@ fn file_identity(_file: &File, _metadata: &fs::Metadata) -> io::Result<FileIdent
     ))
 }
 
+fn changed(path: &Path) -> CommitError {
+    CommitError::Changed(file_refusal(
+        path,
+        "The target changed during the edit. Reread the relevant part before retrying.",
+    ))
+}
+
+fn target_io(path: &Path, action: &str, error: io::Error) -> CommitError {
+    let denied = error.kind() == io::ErrorKind::PermissionDenied;
+    let message = io_refusal(path, action, error);
+    if denied {
+        CommitError::Permission(message)
+    } else {
+        CommitError::Io(message)
+    }
+}
+
 fn io_refusal(path: &Path, action: &str, error: io::Error) -> String {
     #[cfg(windows)]
     {
@@ -433,32 +580,34 @@ fn classify_replace_error(path: &Path, error: io::Error) -> io::Error {
     error
 }
 
-struct Stage {
+pub(super) struct Stage {
     path: PathBuf,
-    committed: bool,
+    file: File,
+    owned_name: bool,
 }
 
 impl Stage {
-    fn create(parent: &Path) -> io::Result<(Self, File)> {
+    fn create(parent: &Path) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         crate::temp::private_file_mode(&mut options);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            options.share_mode(0);
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+            // Keep the identity live through rename while denying data
+            // opens by other handles.
+            options.share_mode(FILE_SHARE_DELETE);
         }
         loop {
             let path = parent.join(format!(".gev-edit-{}.tmp", crate::temp::unique_suffix()));
             match options.open(&path) {
                 Ok(file) => {
-                    return Ok((
-                        Self {
-                            path,
-                            committed: false,
-                        },
+                    return Ok(Self {
+                        path,
                         file,
-                    ))
+                        owned_name: true,
+                    })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -466,17 +615,121 @@ impl Stage {
         }
     }
 
-    fn replace(mut self, target: &Path) -> io::Result<()> {
-        fs::rename(&self.path, target)?;
-        self.committed = true;
+    fn check_binding(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        let named_identity = {
+            let metadata = fs::symlink_metadata(&self.path)?;
+            if !metadata.is_file() {
+                return Err(io::Error::other(
+                    "the staging name is no longer a regular file",
+                ));
+            }
+            file_identity(&self.file, &metadata)?
+        };
+        #[cfg(windows)]
+        let named_identity = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)?;
+            attributes(&file)?.0
+        };
+        #[cfg(not(any(unix, windows)))]
+        let named_identity = attributes(&open_target(&self.path, false)?)?.0;
+        if named_identity != attributes(&self.file)?.0 {
+            return Err(io::Error::other(
+                "the staging name no longer refers to the staged file",
+            ));
+        }
         Ok(())
+    }
+
+    fn replace(&mut self, target: &Path) -> io::Result<()> {
+        self.check_binding()?;
+        fs::rename(&self.path, target)?;
+        self.owned_name = false;
+        Ok(())
+    }
+
+    pub(super) fn cleanup(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.owned_name) {
+            return Ok(());
+        }
+        match self.check_binding() {
+            Ok(()) => fs::remove_file(&self.path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = self.cleanup();
     }
+}
+
+#[cfg(windows)]
+fn local_rename_volume(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, VOLUME_NAME_GUID,
+    };
+    let handle = file.as_raw_handle();
+    let mut filesystem = [0u16; 16];
+    // SAFETY: the handle is live and the filesystem buffer is writable.
+    // A volume GUID must be available for the actual handle, which also
+    // checks paths redirected to a remote volume through a mount or alias.
+    unsafe {
+        GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_GUID) != 0
+            && GetVolumeInformationByHandleW(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            ) != 0
+            && filesystem[..5].iter().copied().eq("NTFS\0".encode_utf16())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_rename_volume(file: &File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the handle is live and the output buffer is writable.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stats) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // ext, tmpfs, btrfs, XFS. Exclude stacked/remote filesystems whose
+        // backing store can make a failed rename result ambiguous.
+        matches!(
+            stats.f_type as u32,
+            0xef53 | 0x01021994 | 0x9123683e | 0x58465342
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        stats.f_flags as libc::c_int & libc::MNT_LOCAL != 0
+            && stats
+                .f_fstypename
+                .iter()
+                .copied()
+                .take(5)
+                .eq([97, 112, 102, 115, 0])
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn local_rename_volume(_file: &File) -> bool {
+    false
 }

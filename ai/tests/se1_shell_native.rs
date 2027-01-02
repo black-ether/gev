@@ -174,11 +174,20 @@ fn edit_waits_for_prior_schedule_settlement_and_orders_later_submissions() {
     let tmp = TempDir::new("edit-schedule");
     let path = tmp.0.join("fixture.txt");
     std::fs::write(&path, "before").unwrap();
+    let second = tmp.0.join("second.txt");
+    std::fs::write(&second, "initial").unwrap();
     let stub = start_stub(vec![
         tool_reply(
             &[
                 schedule_call(0, "prior", r#"{"delay":10,"action":"tada"}"#),
-                edit_call(1, "edit", "fixture.txt", "before", "after"),
+                edit_call_with(
+                    1,
+                    "edit",
+                    &serde_json::json!({"files": [
+                        {"path":"fixture.txt","edits":[{"old":"before","new":"after"}]},
+                        {"path":"second.txt","edits":[{"old":"initial","new":"edited"}]},
+                    ]}),
+                ),
                 schedule_call(2, "later", r#"{"delay":11,"action":"tada"}"#),
             ],
             "",
@@ -215,6 +224,7 @@ fn edit_waits_for_prior_schedule_settlement_and_orders_later_submissions() {
     assert!(session.poll().is_empty());
     assert!(submissions.try_recv().is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "initial");
     finish
         .send(Err(ScheduleError::Unconfirmed("lost response".into())))
         .unwrap();
@@ -225,6 +235,7 @@ fn edit_waits_for_prior_schedule_settlement_and_orders_later_submissions() {
     });
     let (delay, snapshot, finish) = later.unwrap();
     assert_eq!((delay, snapshot.as_str()), (11, "after"));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "edited");
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
     finish
         .send(Ok(ScheduleReceipt {
@@ -270,7 +281,13 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
             tool_reply(
                 &[
                     native_call(0, "shell", r#"{"command":"worker"}"#),
-                    edit_call(1, "edit", "fixture.txt", "original", "changed"),
+                    edit_call_with(
+                        1,
+                        "edit",
+                        &serde_json::json!({"files": [
+                            {"path":"fixture.txt","edits":[{"old":"original","new":"changed"}]}
+                        ]}),
+                    ),
                     inspect,
                 ],
                 "",
@@ -316,6 +333,8 @@ fn edit_checks_same_batch_shell_custody_after_settlement() {
         } else {
             assert_eq!(results[1].status, ToolStatus::Refused);
             assert_eq!(results[1].error, Some(ToolResultError::Custody));
+            let report: serde_json::Value = serde_json::from_str(&results[1].bounded_text).unwrap();
+            assert_eq!(report["files"][0]["status"], "not_attempted");
             assert!(results[1].bounded_text.contains("custody or cleanup is unresolved"));
         }
         let rows = events(&logger);
@@ -349,7 +368,13 @@ fn edit_cancellation_skips_pending_writes_and_preserves_a_committed_exchange() {
         let stub = start_stub(vec![tool_reply(
             &[
                 schedule_call(0, "gate", r#"{"delay":10,"action":"tada"}"#),
-                edit_call(1, "first", "fixture.txt", "original", "first write"),
+                edit_call_with(
+                    1,
+                    "first",
+                    &serde_json::json!({"files": [
+                        {"path":"fixture.txt","edits":[{"old":"original","new":"first write"}]}
+                    ]}),
+                ),
                 edit_call(2, "second", "fixture.txt", "first write", "second write"),
             ],
             "",
@@ -439,6 +464,8 @@ fn edit_cancellation_skips_pending_writes_and_preserves_a_committed_exchange() {
                 })
                 .unwrap();
             assert_eq!(results[1].status, ToolStatus::Succeeded);
+            let report: serde_json::Value = serde_json::from_str(&results[1].bounded_text).unwrap();
+            assert_eq!(report["files"][0]["status"], "committed");
             assert_eq!(results[2].status, ToolStatus::Cancelled);
         }
     }

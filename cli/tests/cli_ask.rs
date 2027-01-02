@@ -277,6 +277,110 @@ fn edit_proposal(old: &str, new: &str) -> String {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn multi_file_edit_proposal() -> String {
+    let arguments = serde_json::json!({"files":[
+        {"path":"edit-fixture.txt", "edits":[{"old":"before","new":"after"}]},
+        {"path":"other.txt", "edits":[{"old":"initial","new":"updated"}]},
+    ]});
+    let mut call = shell_call(0, "provider-edit-fixture", &arguments.to_string());
+    call["function"]["name"] = "edit".into();
+    native_shell_reply(&[call])
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn assert_multi_file_edit_log(dir: &std::path::Path) {
+    use serde_json::Value;
+
+    let rows: Vec<Value> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let writes: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "edit_applied")
+        .collect();
+    assert_eq!(writes.len(), 2);
+    for (index, (path, change)) in [
+        ("edit-fixture.txt", "-before\n"),
+        ("other.txt", "-initial\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = writes[index];
+        assert_eq!(row["write_ordinal"], index + 1);
+        assert_eq!(row["file_index"], index + 1);
+        assert_eq!(row["role"], "replace");
+        assert_eq!(row["supplied_path"], path);
+        assert_eq!(row["invocation_id"], writes[0]["invocation_id"]);
+        assert_eq!(row["diff_status"], "stored");
+        let diff = std::fs::read_to_string(dir.join(row["payload"].as_str().unwrap())).unwrap();
+        assert!(diff.contains(change), "{diff}");
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_multi_file_edit_one_shot_with_and_without_shell() {
+    use serde_json::Value;
+
+    for flags in [&["--log"][..], &["--log", "--no-shell"][..]] {
+        let stub = shell_stub(vec![multi_file_edit_proposal(), sse_reply(REPLY)]);
+        let home = shell_home(&stub);
+        let work = home.root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("edit-fixture.txt"), "before").unwrap();
+        std::fs::write(work.join("other.txt"), "initial").unwrap();
+        let logs = home.root.join("logs");
+        let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+        let args: Vec<_> = flags.iter().copied().chain(["edit both"]).collect();
+        let output = shell_command(&home, &args, &env)
+            .stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            std::fs::read_to_string(work.join("edit-fixture.txt")).unwrap(),
+            "after"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("other.txt")).unwrap(),
+            "updated"
+        );
+        let bodies = stub.bodies();
+        let first: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let tools = first["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().any(|tool| tool["function"]["name"] == "shell"),
+            flags.len() == 1
+        );
+        let edit = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "edit")
+            .unwrap();
+        let files = &edit["function"]["parameters"]["properties"]["files"];
+        assert_eq!(files["minItems"], 1);
+        assert_eq!(files["maxItems"], 8);
+        assert_eq!(files["items"]["additionalProperties"], false);
+        assert!(edit["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("earlier writes remain"));
+        let follow: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let message = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "provider-edit-fixture")
+            .unwrap();
+        let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["files"][0]["status"], "committed");
+        assert_eq!(result["files"][1]["status"], "committed");
+        assert_multi_file_edit_log(&session_dirs(&logs)[0]);
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn assert_edit_sidecar(dir: &std::path::Path, before: &[u8], after: &[u8]) {
     let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
     let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -349,7 +453,9 @@ fn production_native_edit_works_with_default_flags_and_both_shell_opt_outs() {
             .find(|tool| tool["function"]["name"] == "edit")
             .unwrap();
         let description = edit["function"]["description"].as_str().unwrap();
-        assert!(description.contains("check any closest block before copying old from it"));
+        assert!(description.contains(
+            "check that it is the code you meant before copying old from it; otherwise reread the relevant lines"
+        ));
         assert!(description.contains("Use move only within one file."));
         assert!(description.contains("Copy can use the same file or a different existing file."));
         assert!(description.contains("call copy and wait for success, then call delete on the original source range with its original fingerprint"));
@@ -2682,10 +2788,15 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn resume_direct_edit(shell: bool) {
+    use serde_json::Value;
     use std::process::Stdio;
     let stub = shell_stub(vec![
         sse_reply("seed answer"),
-        edit_proposal("before resume", "after resume"),
+        if shell {
+            edit_proposal("before resume", "after resume")
+        } else {
+            multi_file_edit_proposal()
+        },
         sse_reply("follow-up answer"),
     ]);
     let home = stored_home("session-resume-e2e", &stub);
@@ -2695,7 +2806,16 @@ fn resume_direct_edit(shell: bool) {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "seed answer\n");
     let file = home.root.join("work/edit-fixture.txt");
-    std::fs::write(&file, "before resume").unwrap();
+    let (old, new) = if shell {
+        ("before resume", "after resume")
+    } else {
+        ("before", "after")
+    };
+    std::fs::write(&file, old).unwrap();
+    let other = home.root.join("work/other.txt");
+    if !shell {
+        std::fs::write(&other, "initial").unwrap();
+    }
     let dirs = session_dirs(&logs);
     assert_eq!(dirs.len(), 1);
     let dir = dirs[0].clone();
@@ -2750,22 +2870,30 @@ fn resume_direct_edit(shell: bool) {
 
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 3, "seed, local continuation and edit result");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after resume");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
+    if !shell {
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "updated");
+    }
     assert!(bodies[0].contains("stub/alpha-1"));
     let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
     let tools = follow["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "edit"));
     assert_eq!(tools.iter().any(|tool| tool["function"]["name"] == "shell"), shell);
     let edit_result: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
-    assert!(edit_result["messages"]
+    let tool_message = edit_result["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["tool_call_id"] == "provider-edit-fixture"
-            && m["content"]
-                .as_str()
-                .unwrap()
-                .contains("Edited edit-fixture.txt: 1 replacement (line 1).")));
+        .find(|message| message["tool_call_id"] == "provider-edit-fixture")
+        .unwrap();
+    let content = tool_message["content"].as_str().unwrap();
+    if shell {
+        assert!(content.contains("Edited edit-fixture.txt: 1 replacement (line 1)."));
+    } else {
+        let result: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["files"].as_array().unwrap().len(), 2);
+    }
     assert!(
         bodies[1].contains("stub/alpha-2"),
         "follow-up resolves current model"
@@ -2787,7 +2915,6 @@ fn resume_direct_edit(shell: bool) {
         .find(|row| row["kind"] == "session_resumed")
         .expect("session_resumed appended to the existing events.jsonl");
     assert_eq!(resumed["session_id"], id);
-    assert_edit_sidecar(&dir, b"before resume", b"after resume");
     let state_after: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
     assert_eq!(state_after["session_id"], id);
@@ -2800,12 +2927,20 @@ fn resume_direct_edit(shell: bool) {
     assert_eq!(meta_after["turns"], 2);
 
     // Restore the exact old text so replaying the saved call would mutate it.
-    std::fs::write(&file, "before resume").unwrap();
+    std::fs::write(&file, old).unwrap();
+    if !shell {
+        std::fs::write(&other, "initial").unwrap();
+    }
     let reopened = home.run_with_env(&args, &env);
     assert_eq!(reopened.status.code(), Some(0), "{}", stderr(&reopened));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before resume");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
     assert_eq!(stub.bodies().len(), 3);
-    assert_edit_sidecar(&dir, b"before resume", b"after resume");
+    if shell {
+        assert_edit_sidecar(&dir, old.as_bytes(), new.as_bytes());
+    } else {
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "initial");
+        assert_multi_file_edit_log(&dir);
+    }
     assert_eq!(stub.dropped(), 0);
 }
 
