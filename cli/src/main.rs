@@ -138,6 +138,7 @@ mod document;
 mod embedded;
 mod extensions;
 mod help;
+mod line_editor;
 mod sfx;
 mod notify;
 mod model_cmd;

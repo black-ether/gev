@@ -56,6 +56,19 @@ impl LoopInterrupt {
 
 pub(crate) fn read_terminal_line(prompt: &str, latch: &AtomicBool) -> LineRead {
     crate::embedded::interrupt::clear();
+    // The inline editor owns the terminal only when both ends are a terminal;
+    // anything else keeps the plain read_line path byte-identical to before.
+    if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
+        if let Some(read) = crate::line_editor::read_terminal_line(prompt, latch) {
+            return read;
+        }
+    }
+    read_plain_line(prompt, latch)
+}
+
+fn read_plain_line(prompt: &str, latch: &AtomicBool) -> LineRead {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut buf = String::new();
